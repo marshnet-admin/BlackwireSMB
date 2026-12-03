@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "source_companions.h"
+#include "../streamreader/large_alloc.h"
 #include "../streamreader/copy_sha256.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -63,8 +64,8 @@ static int sc_map(struct bw_companion_projection *p,struct sc_row *rows,uint32_t
     qsort(rows,count,sizeof *rows,sc_row_order);size_t pool=0;
     for(uint32_t i=0;i<count;i++){size_t n=strlen(rows[i].path);if(n>BW_MANIFEST_MAX_PATH||bw_manifest_validate_path(rows[i].path,n)||
         n+1>BW_MANIFEST_MAX_PATH_BYTES-pool||(i&&!sc_compare_paths(rows[i-1].path,rows[i].path)))return sc_fail(error,"companion_projected_namespace_invalid");pool+=n+1;}
-    p->map_size=BW_MANIFEST_HEADER_SIZE+(size_t)count*BW_MANIFEST_RECORD_SIZE+pool;p->map=calloc(p->map_size,1);
-    p->digest_size=56u+32u*(size_t)count;p->digests=calloc(p->digest_size,1);if(!p->map||!p->digests)return sc_fail(error,"companion_memory_limit");
+    p->map_size=BW_MANIFEST_HEADER_SIZE+(size_t)count*BW_MANIFEST_RECORD_SIZE+pool;p->map=bw_large_calloc(p->map_size,1);
+    p->digest_size=56u+32u*(size_t)count;p->digests=bw_large_calloc(p->digest_size,1);if(!p->map||!p->digests)return sc_fail(error,"companion_memory_limit");
     memcpy(p->map,BW_MANIFEST_MAGIC,8);sc_p32(p->map+8,2);sc_p32(p->map+12,BW_MANIFEST_RECORD_SIZE);sc_p32(p->map+16,count);sc_p64(p->map+24,pool);
     uint8_t *paths=p->map+BW_MANIFEST_HEADER_SIZE+(size_t)count*BW_MANIFEST_RECORD_SIZE;size_t at=0;
     for(uint32_t i=0;i<count;i++){size_t n=strlen(rows[i].path);uint8_t *r=p->map+BW_MANIFEST_HEADER_SIZE+(size_t)i*BW_MANIFEST_RECORD_SIZE;
@@ -79,8 +80,8 @@ static int sc_map(struct bw_companion_projection *p,struct sc_row *rows,uint32_t
 }
 void bw_companion_projection_clear(struct bw_companion_projection **owner){
     if(!owner)return;struct bw_companion_projection *p=*owner;*owner=NULL;if(!p)return;
-    if(p->map){sc_clear(p->map,p->map_size);free(p->map);}if(p->digests){sc_clear(p->digests,p->digest_size);free(p->digests);}
-    if(p->receipt){sc_clear(p->receipt,p->receipt_size);free(p->receipt);}sc_clear(p,sizeof *p);free(p);
+    if(p->map){sc_clear(p->map,p->map_size);bw_large_free(p->map);}if(p->digests){sc_clear(p->digests,p->digest_size);bw_large_free(p->digests);}
+    if(p->receipt){sc_clear(p->receipt,p->receipt_size);bw_large_free(p->receipt);}sc_clear(p,sizeof *p);free(p);
 }
 int bw_companion_projection_create(struct bw_companion_projection **out,const struct bw_companion_binding *b,
     const struct bw_companion_source_tables *source,uint32_t presence,const char **error){
@@ -106,7 +107,7 @@ int bw_companion_projection_create(struct bw_companion_projection **out,const st
     if(boot!=1)return sc_fail(error,"companion_source_boot_invalid");if(!selected)return 1;
     uint64_t row_count=(uint64_t)original.count+alias_count+1u-(selected==2u&&reader_source!=UINT32_MAX);
     if(row_count>BW_MANIFEST_MAX_FILES)return sc_fail(error,"companion_projected_file_limit");
-    struct bw_companion_projection *p=calloc(1,sizeof *p);struct sc_row *rows=calloc((size_t)row_count,sizeof *rows);
+    struct bw_companion_projection *p=calloc(1,sizeof *p);struct sc_row *rows=bw_large_calloc((size_t)row_count,sizeof *rows);
     struct sc_material *materials=calloc(material_count,sizeof *materials);int result=-1;uint32_t used=0,mu=0;
     if(!p||!rows||!materials){sc_fail(error,"companion_memory_limit");goto done;}
     for(uint32_t i=0;i<original.count;i++){struct bw_manifest_record row;if(bw_manifest_get(&original,i,&row)){sc_fail(error,"companion_original_row_invalid");goto done;}
@@ -127,7 +128,7 @@ int bw_companion_projection_create(struct bw_companion_projection **out,const st
     if(p->receipt_size>BW_COMPANION_RECEIPT_LIMIT){sc_fail(error,"companion_receipt_limit");goto done;}
     rows[used++]=(struct sc_row){BW_COMPANION_RECEIPT_PATH,NULL,UINT32_MAX,BW_MANIFEST_LOCAL,p->receipt_size,image_mtime,sc_zero};
     if(used!=row_count||sc_map(p,rows,used,error))goto done;
-    p->receipt=calloc(p->receipt_size,1);if(!p->receipt){sc_fail(error,"companion_memory_limit");goto done;}uint8_t *h=p->receipt;
+    p->receipt=bw_large_calloc(p->receipt_size,1);if(!p->receipt){sc_fail(error,"companion_memory_limit");goto done;}uint8_t *h=p->receipt;
     memcpy(h,"BWCPR001",8);sc_p32(h+8,1);sc_p32(h+12,BW_COMPANION_HEADER_BYTES);sc_p32(h+16,BW_COMPANION_ROW_BYTES);sc_p32(h+20,mu);sc_p64(h+24,pool);sc_p64(h+32,p->receipt_size);
     sc_p32(h+40,b->provider->kind);sc_p32(h+44,b->provider->policy);sc_p32(h+48,selected);sc_p32(h+52,presence);memcpy(h+56,b->prepare_run,32);
     memcpy(h+88,b->provider->binding.sha256,32);memcpy(h+120,b->source_generation_sha256,32);cp_sha_bytes(source->map,source->map_size,h+152);cp_sha_bytes(source->digests,source->digest_size,h+184);
@@ -144,7 +145,7 @@ int bw_companion_projection_create(struct bw_companion_projection **out,const st
     uint32_t receipt_row=sc_find(rows,used,BW_COMPANION_RECEIPT_PATH);if(receipt_row==UINT32_MAX||cursor!=pool){sc_fail(error,"companion_receipt_row_missing");goto done;}
     cp_sha_bytes(p->receipt,p->receipt_size,p->digests+56u+32u*receipt_row);*out=p;p=NULL;result=0;
 done:
-    if(rows){for(uint32_t i=0;i<used;i++)free(rows[i].owned);free(rows);}free(materials);bw_companion_projection_clear(&p);return result;
+    if(rows){for(uint32_t i=0;i<used;i++)free(rows[i].owned);bw_large_free(rows);}free(materials);bw_companion_projection_clear(&p);return result;
 }
 int bw_companion_projection_tables(const struct bw_companion_projection *p,struct bw_companion_tables *out){
     if(!out)return -1;memset(out,0,sizeof *out);if(!p)return -1;

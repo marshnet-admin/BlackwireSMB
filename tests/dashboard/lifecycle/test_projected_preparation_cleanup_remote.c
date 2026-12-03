@@ -9,6 +9,7 @@
 /* Container source reads belong only to the synthetic producer above. No
  * execution admission or live connection is permitted by this test. */
 int bw_container_smb_open_owned_metadata(struct bw_container_smb *p,struct smb2_context **owner,const char *name){(void)p;(void)owner;(void)name;abort();}
+int bw_container_smb_identity(struct smb2_context *s,const char *path,struct smb2_stat_64 *out){(void)s;(void)path;(void)out;abort();}
 int bw_container_smb_close(struct bw_container_smb *p){(void)p;abort();}
 static void sql_execute(const char *path,const char *sql){sqlite3 *db=NULL;C(sqlite3_open(path,&db)==SQLITE_OK&&sqlite3_exec(db,sql,NULL,NULL,NULL)==SQLITE_OK&&sqlite3_close(db)==SQLITE_OK);}
 static void dir_hash_at(const char *path,const char *relative,struct cp_sha *sha){

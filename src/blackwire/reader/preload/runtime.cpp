@@ -8,6 +8,7 @@
 #include "ampr_emu_sync.h"
 #include "ampr_emu_runtime_memory.h"
 #include "../bw/streamreader/cache.h"
+#include "../bw/streamreader/manifest.h"
 #include <_kernel.h>
 #include <sys/dmem.h>
 #include <fcntl.h>
@@ -18,6 +19,28 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+// Large reader buffers (file-map copies, lookup tables) come from AMPR's
+// static internal pool. The game's libc heap can be far smaller at startup:
+// a 166,727-file map (Astro Bot) failed std::malloc and the PRX refused to
+// start. Small requests, or a full pool, keep the original malloc path.
+// The pool is static reader storage published on first use; the reader's
+// metadata load runs before AMPR's own index load would publish it.
+extern "C" void *bp_large_alloc(size_t size){
+    if(!size)return nullptr;
+    if(size>=(1u<<20)){
+        const int saved=errno;
+        bool ready=ampr_internal_amm_pool_prepare_static_storage("bw.reader.large");
+        size_t granted=0;void *p=ready?ampr_internal_amm_pool_alloc(size,&granted,"bw.reader.large",false,64u):nullptr;
+        if(p&&granted>=size){errno=saved;return p;}
+        if(p)(void)ampr_internal_amm_pool_free(p,"bw.reader.large.short");
+        void *fallback=std::malloc(size);
+        sce::Ampr::Emu::kernelDebugLogf("[BWREAD_MEM1] event=large-alloc requested=%llu poolReady=%u granted=%llu malloc=%u",
+            (unsigned long long)size,ready?1u:0u,(unsigned long long)granted,fallback?1u:0u);
+        errno=saved;return fallback;
+    }
+    return std::malloc(size);
+}
+extern "C" void bp_large_free(void *p){if(p&&!ampr_internal_amm_pool_free(p,"bw.reader.large"))std::free(p);}
 #include <cstring>
 extern "C" {
 #include "../bw/library/reader_selection.h"
@@ -220,7 +243,7 @@ struct Input {
         if((uint64_t)captured.st_size>cap)return input_fail(id,3,0,0,3,(uint64_t)captured.st_size,cap);
         if((captured.st_mode&07777)!=mode)return input_fail(id,3,0,0,4,captured.st_mode&07777,mode);
         if(captured.st_nlink>1)return input_fail(id,3,0,0,5,captured.st_nlink,1);
-        size=(size_t)captured.st_size;bytes=std::malloc(size);saved=errno;if(!bytes)return input_fail(id,4,0,saved);
+        size=(size_t)captured.st_size;bytes=bp_large_alloc(size);saved=errno;if(!bytes)return input_fail(id,4,0,saved);
         for(size_t at=0;at<size;){
             if(current(nullptr))return input_fail(id,5,-1,0);
             size_t want=size-at;if(want>65536)want=65536;
@@ -236,7 +259,7 @@ struct Input {
         struct stat now{};int result=ops.stat(fd,&now);int saved=errno;if(result)return input_fail(id,2,result,saved);
         return same(captured,now)?named():identity_fail(id,captured,now);
     }
-    bool clear(){bool ok=true;if(bytes){volatile unsigned char *p=(volatile unsigned char*)bytes;for(size_t i=0;i<size;i++)p[i]=0;std::free(bytes);bytes=nullptr;}if(fd>=0){int result=ops.close(fd);int saved=errno;ok=result==0;if(!ok){home_start.release_unknown=true;input_fail(id,11,result,saved);}fd=-1;}return ok;}
+    bool clear(){bool ok=true;if(bytes){volatile unsigned char *p=(volatile unsigned char*)bytes;for(size_t i=0;i<size;i++)p[i]=0;bp_large_free(bytes);bytes=nullptr;}if(fd>=0){int result=ops.close(fd);int saved=errno;ok=result==0;if(!ok){home_start.release_unknown=true;input_fail(id,11,result,saved);}fd=-1;}return ok;}
 };
 // BP_INPUT_DIAGNOSTIC_END
 // BP_HOME_ADMISSION_BEGIN
@@ -323,7 +346,7 @@ bool bp_metadata_prepare(){
     unsigned mask=(ops.open?1u:0u)|(ops.stat?2u:0u)|(ops.pread?4u:0u)|(ops.close?8u:0u);
     if(mask!=15)input_fail(0,12,-1,0,0,mask,15);
     if(ops.open&&ops.stat&&ops.pread&&ops.close&&metadata_guard()&&
-       map.load("/app0/blackwire.files",40u*1024u*1024u,0644)&&
+       map.load("/app0/blackwire.files",BW_MANIFEST_MAX_BYTES,0644)&&
        private_inputs_for_launch(map)&&
        selection.load("/app0/fakelib2/blackwire-reader.selection",4096,0600)&&
        share.load("/app0/fakelib2/blackwire-reader.share",4096,0600)&&

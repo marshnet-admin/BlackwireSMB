@@ -77,6 +77,10 @@ for n in (4096,4097):
  if n==4097:
   add('namespace-4097-pfsc-pfs',pfsc(namespace))
   add('namespace-4097-wrapped-pfsc-exfat',wrapped(make_exfat(files)[0]))
+# 9000 files in 180 folders: the exFAT name table must grow past its first size.
+big=dict(base)
+for i in range(8998):big[f'g{i//50:03d}/f{i:04d}.bin']=b'x'
+add('namespace-9000-exfat',pfsc(make_exfat(big)[0]))
 
 # Regression thresholds: the former 1MiB path ceiling was separate from the former 4096-file ceiling.
 longfiles=dict(base)
@@ -85,7 +89,7 @@ for i in range(4050):
  leaf=f'{i:05d}-'+'x'*238
  longfiles[f'g{group//50:02d}/subgroup-{group:03d}/'+leaf]=b'x'
 add('namespace-path-budget',make_pfs(longfiles)[0])
-# A well-formed but fragmented exFAT allocation: two occupied adjacent data clusters are swapped in FAT.
+# A fragmented exFAT allocation whose second piece lands on a cluster the bitmap marks free.
 frag_files={**base,'asset.bin':b'x'*8192}
 frag,fl=make_exfat(frag_files)
 first=fl['nodes']['asset.bin']['first']
@@ -93,17 +97,21 @@ first=fl['nodes']['asset.bin']['first']
 second=first+3
 struct.pack_into('<I',frag,fl['fat']+first*4,second)
 struct.pack_into('<I',frag,fl['fat']+second*4,0xffffffff)
-add('fragmented-exfat',frag,'unsupported_format',-4)
+add('fragmented-exfat-unallocated',frag,'container_unverified',-2)
+# Well-formed fragmented files and directories are admitted and prepared through their runs.
+spread={**base,'asset.bin':bytes(range(256))*97,'sce_sys/icon0.png':b'neutral'*3000}
+spread.update({f'many/f{i:03d}.bin':b'many' for i in range(150)})
+add('fragmented-exfat',pfsc(make_exfat(spread,fragmented={'asset.bin','sce_sys/icon0.png','many','sce_sys'})[0]))
 reports=[]
 stages={
  'undersized-image':'image_size','unrecognized-header':'container_open',
  'missing-root-eboot':'boot_file','zero-root-eboot':'boot_file',
  'missing-root-param':'param_file','oversize-param':'param_file',
  'invalid-title-metadata':'param_metadata','signed-pfs-variant':'container_open',
- 'compressed-inner-file':'namespace','compressed-required-module':'namespace','parser-inode-budget':'container_open','fragmented-exfat':'container_open'}
+ 'compressed-inner-file':'namespace','compressed-required-module':'namespace','parser-inode-budget':'container_open','fragmented-exfat-unallocated':'container_open'}
 errors={0:'none',-2:'invalid_format',-4:'unsupported_format',-6:'metadata_limit'}
 def check(label,p,status,error):
- prepare=label in ('namespace-4097-files','namespace-4097-pfsc-pfs','namespace-4097-wrapped-pfsc-exfat','namespace-path-budget','compressed-excluded-inner-file')
+ prepare=label in ('namespace-4097-files','namespace-4097-pfsc-pfs','namespace-4097-wrapped-pfsc-exfat','namespace-path-budget','compressed-excluded-inner-file','fragmented-exfat')
  r=json.loads(run([binary,*(['--prepare'] if prepare else []),p]));r['label']=label
  assert r['result']==0,(label,r)
  if status is None:
@@ -116,12 +124,14 @@ def check(label,p,status,error):
   assert item['containerErrorCode']==error and item['containerErrorName']==errors[error],(label,r)
   assert item['containerStage']==stages.get(label,'validated'),(label,r)
   assert r['catalog']['containerCandidates']==1 and r['catalog']['containersValidated']==int(error==0) and r['catalog']['containersRejected']==int(error!=0),(label,r)
-  assert 0<=item['namespaceFilesObserved']<=131072 and 0<=item['namespacePathBytesObserved']<=32*1024*1024,(label,r)
+  assert 0<=item['namespaceFilesObserved']<=262144 and 0<=item['namespacePathBytesObserved']<=32*1024*1024,(label,r)
+  if label=='namespace-9000-exfat':assert item['namespaceFilesObserved']==9000,(label,r)
   if label=='namespace-4096-files':assert item['namespaceFilesObserved']==4096,(label,r)
   if label.startswith('namespace-4097'):assert item['namespaceFilesObserved']==4097 and r['preparedFiles']==4097,(label,r)
   if label=='namespace-path-budget':assert item['namespacePathBytesObserved']>1024*1024 and r['preparedFiles']==4052,(label,r)
   if label=='compressed-excluded-inner-file':assert item['namespaceFilesObserved']==2 and r['preparedFiles']==2,(label,r)
-  if prepare:assert r['hashedFiles']==r['copiedFiles']==2 and r['hashedBytes']==r['copiedBytes']>0,(label,r)
+  if label=='fragmented-exfat':assert item['namespaceFilesObserved']==len(spread) and r['preparedFiles']==len(spread),(label,r)
+  if prepare and label!='fragmented-exfat':assert r['hashedFiles']==r['copiedFiles']==2 and r['hashedBytes']==r['copiedBytes']>0,(label,r)
  reports.append(r)
 for variant in variants:check(*variant)
 # Vary location of rejected images to detect aborted or reordered valid neighbors.
@@ -141,7 +151,7 @@ for order,paths in (('forward',mixed),('reverse',list(reversed(mixed))),('interl
  reports.append(r)
 # Maximum shared budgets are tested with the actual callbacks/planner over a
 # generated metadata stream. Real parsers count directories too, so this does
-# not claim a 131072-file disk image passed its independent inode/entry cap.
+# not claim a 262144-file disk image passed its independent inode/entry cap.
 boundaries=[]
 for preparation in (False,True):
  exe=OUT/('namespace-preparation-test' if preparation else 'namespace-catalog-test')

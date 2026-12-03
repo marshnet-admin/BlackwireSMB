@@ -60,7 +60,8 @@ with tempfile.TemporaryDirectory(prefix='blackwire-image-failure-') as temp:
     flags = ['clang-18', '-std=gnu11', '-D_DEFAULT_SOURCE=1', '-O1', '-g', '-Wall', '-Wextra',
              '-Werror', '-Wno-misleading-indentation', '-Wno-unused-function', '-ffunction-sections',
              '-fdata-sections', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-             '-fno-omit-frame-pointer', '-I', ROOT / 'src/blackwire', '-I', ROOT / 'vendor/libsmb2/include']
+             '-fno-omit-frame-pointer', '-I', ROOT / 'src/blackwire', '-I', ROOT / 'src/blackwire/library',
+             '-I', ROOT / 'vendor/libsmb2/include']
     for diagnostic in (False, True):
         binary = OUT / ('diagnostic-test' if diagnostic else 'normal-test')
         run([*flags, f'-DBW_SEND_DIAGNOSTIC={int(diagnostic)}',

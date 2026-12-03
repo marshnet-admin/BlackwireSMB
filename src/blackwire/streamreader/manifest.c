@@ -1,4 +1,5 @@
 #include "manifest.h"
+#include "large_alloc.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -137,7 +138,7 @@ enum bw_manifest_error bw_manifest_open(struct bw_manifest *view,
     if (strings != count) return BW_MANIFEST_PATH;
     size_t capacity = 2;
     while (capacity < (size_t)count * 2) capacity *= 2;
-    slots = calloc(capacity, sizeof *slots);
+    slots = bw_large_calloc(capacity, sizeof *slots);
     if (!slots) return BW_MANIFEST_NO_MEMORY;
     for (uint32_t id = 0; id < count; id++) {
         const uint8_t *record = candidate._records + (size_t)id * BW_MANIFEST_RECORD_SIZE;
@@ -175,7 +176,7 @@ enum bw_manifest_error bw_manifest_open(struct bw_manifest *view,
     }
     *view = candidate;
 done:
-    free(slots);
+    bw_large_free(slots);
     return error;
 }
 enum bw_manifest_error bw_manifest_get(const struct bw_manifest *view,

@@ -266,20 +266,19 @@ static int na_original_row(struct bw_native_launch_admission *p,uint32_t physica
         if(!strcmp(source.path,target.path)){*original=i;*row=source;return 0;}}
     return -1;
 }
-static int na_container_source(struct bw_native_launch_admission *p,struct bw_source_smb *source){
-    struct bw_container_smb *image=calloc(1,sizeof *image);
-    struct bw_container_manifest files={0};int result=-1;uint8_t generation[32];
-    const struct bw_manifest *original=p->companions?&p->companions->original_manifest:&p->manifest;
+/* Dashboard launch: prove the image is the exact generation Send prepared.
+ * The generation binds the image's type/ino/size/mtime/ctime with the map
+ * hash, so one stat is the same evidence the reader's per-read generation
+ * checks use, and the reader re-validates the image when it opens it. Walking
+ * every entry here (166,727 for Astro Bot) exceeded the reader's 20 s home
+ * startup window. Two stats around an open handle reject a swap in between. */
+static int na_container_identity(struct bw_native_launch_admission *p,struct bw_source_smb *source){
     const uint8_t *original_sha=p->companions?p->companions->original_map_sha256:p->map_sha256;
-    if(!image||na_source_current(p)||bw_container_smb_open_owned_metadata(image,&source->smb,p->identity.binding.source)||
-       bw_container_manifest_bind(&files,&image->container,original)||na_source_current(p))goto done;
-    bw_provider_image_generation(&p->identity,&image->admitted,original_sha,generation);
-    if(memcmp(generation,p->generation,32)||bw_container_validate(&image->container)||na_current(p))goto done;
-    result=0;
-done:
-    bw_container_manifest_destroy(&files);
-    if(image){if(bw_container_smb_close(image))result=-1;free(image);}
-    return result;
+    struct smb2_stat_64 held={0};uint8_t generation[32];int result=-1;
+    if(na_source_current(p)||bw_container_smb_identity(source->smb,p->identity.binding.source,&held))return -1;
+    bw_provider_image_generation(&p->identity,&held,original_sha,generation);
+    if(!memcmp(generation,p->generation,32)&&!na_current(p))result=0;
+    memset(generation,0,sizeof generation);return result;
 }
 int bw_native_launch_admission_source(struct bw_native_launch_admission *p,const struct bw_share_config *connection,
     struct bw_source_smb *source,const struct bw_reader_selection *selected,uint8_t map_sha[32],uint8_t generation[32],const char **error){
@@ -289,7 +288,7 @@ int bw_native_launch_admission_source(struct bw_native_launch_admission *p,const
        bw_provider_binding_init(&identity,connection,p->identity.binding.source,p->identity.binding.title,p->identity.kind)||
        !na_bound(&p->identity,&identity)||na_selected(p,selected)||na_current(p))goto done;
     if(identity.kind==BW_PROVIDER_CONTAINER){
-        if(na_container_source(p,source)||na_current(p))goto done;
+        if(na_container_identity(p,source)||na_current(p))goto done;
         memcpy(map_sha,p->map_sha256,32);memcpy(generation,p->generation,32);p->source_checked=1;result=0;goto done;
     }
     for(unsigned i=0;i<p->file_count;i++){

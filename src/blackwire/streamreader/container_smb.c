@@ -152,12 +152,21 @@ int bw_container_smb_open_owned(struct bw_container_smb *p,struct smb2_context *
 int bw_container_smb_open_owned_metadata(struct bw_container_smb *p,struct smb2_context **owner,const char *path){
     return open_image(p,owner?*owner:NULL,path,owner,1);
 }
+int bw_container_smb_identity(struct smb2_context *smb,const char *path,struct smb2_stat_64 *out){
+    if(!smb||!path||!out)return -1;memset(out,0,sizeof *out);
+    struct smb2_stat_64 named={0},held={0},again={0};
+    if(smb2_stat(smb,path,&named)||named.smb2_type!=SMB2_TYPE_FILE)return -1;
+    struct smb2fh *handle=smb2_open(smb,path,O_RDONLY);if(!handle)return -1;
+    int bad=smb2_fstat(smb,handle,&held)||smb2_stat(smb,path,&again)||!same(&named,&held)||!same(&held,&again);
+    if(smb2_close(smb,handle))bad=1;
+    if(!bad)*out=held;return bad?-1:0;
+}
 int bw_container_smb_close(struct bw_container_smb *p) {
     if (!p) return BW_PFS_ARGUMENT;
     int result=0;
     if (p->handle) result=smb2_close(p->smb,p->handle);
     if(result)BW_IMAGE_FAILURE(p,"close",result,0,0,NULL,NULL);
-    p->handle=NULL;p->container.ready=0;p->failed=1;
+    p->handle=NULL;bw_container_close(&p->container);p->failed=1;
     if (result) failure(p,result,BW_IMAGE_FAILURE_CLOSE,1);
     window_release(p);
     return result;

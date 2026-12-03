@@ -6,6 +6,7 @@
 /* The optional real NRC-owner creation below is folder-only. Offline image
  * producer/removal cases never ask execution admission to connect an image. */
 int bw_container_smb_open_owned_metadata(struct bw_container_smb *p,struct smb2_context **owner,const char *name){(void)p;(void)owner;(void)name;abort();}
+int bw_container_smb_identity(struct smb2_context *s,const char *path,struct smb2_stat_64 *out){(void)s;(void)path;(void)out;abort();}
 int bw_container_smb_close(struct bw_container_smb *p){(void)p;abort();}
 struct cleanup_fixture {struct smb2_context *context;const char *mode;char game[1800],moved[1850];unsigned exclusions,renamed;};
 static int cleanup_current(void *opaque){struct cleanup_fixture *p=opaque;return current(p->context);}

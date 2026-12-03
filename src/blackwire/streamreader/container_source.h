@@ -32,10 +32,15 @@ struct bw_container {
  * temporarily allocates bounded inode/name metadata. No extraction/mount/write.
  * Admits plain unsigned D32 PFS, PFSC->PFS, and one-file PFS->PFSC->PFS wrappers.
  * Also admits MkPFS exFAT (bare or in the same wrappers): one FAT, fully
- * initialized contiguous file/directory allocations. Fragmented allocations,
- * TexFAT, signed/encrypted PFS and unknown critical entries refuse.
+ * initialized file/directory allocations, contiguous or fragmented. A
+ * fragmented exFAT image retains a bounded run table: call bw_container_close
+ * before freeing or reopening the object. TexFAT, signed/encrypted PFS and
+ * unknown critical entries refuse.
  */
 int bw_container_open(struct bw_container *,const struct bw_container_ops *,void *,uint64_t);
+/* Releases retained exFAT run tables; safe on any opened, failed or zeroed
+ * object and idempotent. The object is not ready afterwards. */
+void bw_container_close(struct bw_container *);
 int bw_container_walk(struct bw_container *,bw_pfs_visit_fn,void *,uint32_t *);
 /* Generation-fenced typed metadata walk; emits files AND directories, including
  * empty directories. No file bytes or writes. Never infer presence from map. */

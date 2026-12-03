@@ -133,7 +133,7 @@ static int manual_image_title(struct bw_nrc_remote *r,const char *path,const str
     stage="manual_image_final_generation";if(image_current(&local)||bw_container_validate(image))goto done;
     rc=0;
 done:
-    free(bytes);free(image);
+    free(bytes);bw_container_close(image);free(image);
     if(local.failed){stage=local.stage;error=local.error;rc=-1;}
     if(fd>=0&&close(fd)){stage="manual_image_close";error=errno;r->observation_release_unknown=1;rc=-1;}
     if(!rc&&current(r)){stage="manual_image_final_authority";error=0;rc=-1;}

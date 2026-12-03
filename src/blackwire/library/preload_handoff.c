@@ -94,14 +94,22 @@ static int ph_verify(struct ph_operation *p,const char *leaf,int fd,struct bw_pr
        (before.st_mode&07777)!=0600||before.st_size<0||(uint64_t)before.st_size!=file->bytes||
        (!capture&&!ph_file_same(&file->identity,&before))||
        cp_fstatat(p->folder,leaf,&named,AT_SYMLINK_NOFOLLOW)||!ph_file_same(&before,&named))goto done;
+    /* The projection can be tens of MiB (27 MB for Astro Bot). Re-proving
+     * the paths, owner and deadline before every 32 KiB chunk cost two
+     * realpaths and two owner checks each time, so releasing that file after
+     * the game exited overran its 5 s cleanup window. Re-check it every MiB;
+     * the identity, path and digest checks around the read are unchanged.
+     * Small selection/share files keep a check before every chunk. */
+    const int projection=!strcmp(leaf,BW_PRELOAD_HANDOFF_PROJECTION);
+    const size_t interval=projection?(size_t)1048576u:0u;size_t since=0;
     for(size_t at=0;at<file->bytes;) {
-        size_t chunk=!strcmp(leaf,BW_PRELOAD_HANDOFF_PROJECTION)?sizeof bytes:256u;
+        size_t chunk=projection?sizeof bytes:256u;
         size_t take=file->bytes-at;if(take>chunk)take=chunk;
-        if(ph_paths(p))goto done;
+        if(!at||since>=interval){if(ph_paths(p))goto done;since=0;}
         ssize_t got=pread(fd,bytes,take,(off_t)at);
         if(got<0&&errno==EINTR)continue;
         if(got<=0||(size_t)got>take)goto done;
-        cp_sha_update(&hash,bytes,(size_t)got);at+=(size_t)got;
+        cp_sha_update(&hash,bytes,(size_t)got);at+=(size_t)got;since+=(size_t)got;
     }
     if(ph_paths(p)||pread(fd,bytes,1,(off_t)file->bytes)!=0||fstat(fd,&after)||!ph_file_same(&before,&after)||
        cp_fstatat(p->folder,leaf,&named,AT_SYMLINK_NOFOLLOW)||!ph_file_same(&before,&named)||ph_paths(p))goto done;

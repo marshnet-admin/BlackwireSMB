@@ -34,6 +34,15 @@ Lifecycle history is not a live process census. An unmatched start does not by i
 
 A matched finalizing record is only the log's logical end of that tracked process. Stock ShadowMount can still be completing cleanup or releasing its runtime afterward. Parsing that record neither certifies full cleanup nor transfers Blackwire's process identity or registration ownership to a replacement PID.
 
+### Interrupted Send
+
+A Send that stops before publishing its receipt (closed payload, network loss, console sleep) leaves an owned game folder without `prepared.bin`. Blackwire reports that copy as a **partial copy** rather than Ready or missing.
+
+- **Send files** resumes it. Files already copied with their recorded size and generation are kept; run-bound metadata (digests, file map, companion receipt, index and generation markers) is rebuilt for the new run, so nothing from the interrupted run is trusted without being written again.
+- **Remove partial copy** deletes only that owned folder and its state files, without following links or leaving the console filesystem, and then confirms the source is absent. It refuses if a receipt appeared or ownership cannot be proven.
+
+A Send may run for up to four hours. Progress is logged every 10,000 files, so very large games (Astro Bot: 166,727 files) remain visibly active. The library scan validates each prepared copy's receipt, file map, index, companion tables and roots, but no longer opens every game file; Send, setup registration and Play verification keep the full per-file checks.
+
 ## Launch from the Games area
 
 A completed setup retains the game's ordinary PS5 icon after normal exit. Select that icon with **Blackwire running and the PC share available**. The reader asks the resident over console loopback for that game's startup inputs. No earlier web Play request is needed.

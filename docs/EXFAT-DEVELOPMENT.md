@@ -11,11 +11,23 @@ The new adapter uses the existing PFSC decoder, immutable SMB generation checks 
 ## Admitted layout
 
 - Clean exFAT revision 1.00 volumes, one FAT, bounded sector/cluster geometry and fully initialized files (`ValidDataLength == DataLength`).
-- Contiguous directory and file allocations, either with a matching FAT chain or with NoFatChain set. Fragmented allocations, TexFAT, unknown critical entries and other layouts refuse.
+- Contiguous directory and file allocations, either with a matching FAT chain or with NoFatChain set.
+- Up to 262,144 files and directories per image, and up to 262,144 files per game (`BW_MANIFEST_MAX_FILES`; `blackwire.files` may then reach `BW_MANIFEST_MAX_BYTES`, 40 MiB + 8 MiB of records).
+- Fragmented (FAT-linked, non-contiguous) file and directory allocations, up to 1,048,576 runs per image in total. The root directory, allocation bitmap and up-case table must still be contiguous. TexFAT, unknown critical entries and other layouts refuse.
 - Bare exFAT, PFSC containing exFAT, and the supported one-file PFS wrappers. Diagnostic format labels are `exfat`, `pfsc_exfat` and `nested_exfat`.
 - UTF-16 filenames converted to validated UTF-8 paths, with the image's checked Unicode up-case table used for name hashing, case-insensitive lookup and sibling-collision checks.
 
 Both boot checksums, geometry, FAT chains, allocation bits, up-case checksum, entry-set/name checksums, path limits, cycles and overlapping allocations are checked. The existing 32-byte file tokens and 64 MiB payload-cache budget remain unchanged. A fixed 128 KiB Unicode map is added to the container workspace; temporary namespace metadata is bounded and released after walking.
+
+### Metadata caches
+
+Directory, FAT and allocation-bitmap reads use separate page caches (64 KiB, 64 KiB and 16 KiB). They interleave for every entry, so a single shared page made each entry cost several source reads; on a 6,000-file synthetic image, opening dropped from 18,435 to 143 source reads (PFSC: 23,415 reads and 568 MB decoded, down to 226 and 6.7 MB). The in-game reader must open the image within its 20-second home-startup window, which large FAT-linked images previously exceeded.
+
+### Fragmented allocations
+
+When the image is opened, the namespace walk follows every FAT chain once. Each fragmented allocation is stored as a run list (8 bytes per run) keyed by its first cluster, which is the existing file-token inode, so tokens keep their 32-byte form. Reads look up the first cluster; contiguous files miss the table and keep the single contiguous read, while fragmented reads are split at run boundaries. Later walks must reproduce exactly the recorded runs. Every run is checked against the allocation bitmap and included in the overlap check, so cross-linked, cyclic or escaping chains still refuse.
+
+Contiguous images allocate nothing extra. A fragmented image keeps its run table until `bw_container_close`, which every owner calls before freeing a container (`bw_container_smb_close` does so itself). Diagnostic builds log `container-fragmented allocations=<n> runs=<n>` when an image has any.
 
 ## PC checks
 

@@ -2,7 +2,11 @@
 #define BW_NATIVE_SEND_H
 #include "source_binding.h"
 #include "source_provider.h"
-enum bw_prepared_state {BW_PREPARED_ABSENT,BW_PREPARED_VALID,BW_PREPARED_INVALID,BW_PREPARED_UNKNOWN};
+/* PARTIAL: an interrupted Send left a game root that is positively owned
+ * (exact owner file, same device/user, matching state source.json) but no
+ * completion receipt. Send may resume it; Remove partial copy may delete it.
+ * It never grants Play. */
+enum bw_prepared_state {BW_PREPARED_ABSENT,BW_PREPARED_VALID,BW_PREPARED_INVALID,BW_PREPARED_UNKNOWN,BW_PREPARED_PARTIAL};
 enum bw_native_send_result {BW_SEND_OK=0,BW_SEND_FAILED=-1,BW_SEND_UNCONFIRMED=-2,BW_SEND_BUSY=1};
 enum bw_native_retirement_state {BW_RETIRE_NONE,BW_RETIRE_COMPLETE,BW_RETIRE_REFUSED,BW_RETIRE_RECOVERY_REQUIRED};
 struct bw_native_prepared {
@@ -56,11 +60,19 @@ int bw_native_send_files(const struct bw_native_send_files *,struct bw_native_pr
 /* Read-only durable metadata/index inspection. This does not rehash every
  * startup body and never grants Play. bytes_verified is false after reload. */
 int bw_native_send_inspect(const char *,const struct bw_provider_binding *,struct bw_native_prepared *);
+/* Receipt/hash/identity checks without the per-file filesystem walk; used to
+ * build a launch selection inside the dashboard startup window. */
+int bw_native_send_inspect_light(const char *,const struct bw_provider_binding *,struct bw_native_prepared *);
 /* Read-only launch preflight: rehash every LOCAL body against the checked
  * durable digest table, then recheck namespace/record identity. The caller's
  * guard is required and may cancel between files. Success proves local startup
  * bytes only; it does not verify the current PC source, register or launch. */
 int bw_native_send_verify(const char *,const struct bw_provider_binding *,int (*)(void *),void *,struct bw_native_prepared *);
+/* Delete a PARTIAL copy: only the owned game root (no links followed, same
+ * device) and the known state files. The owner file is removed last so an
+ * interrupted discard stays PARTIAL and can be repeated. Ends ABSENT or fails. */
+int bw_native_send_discard_partial(const char *base,const struct bw_provider_binding *identity,int (*current)(void *),void *opaque,
+    void (*progress)(void *,uint32_t removed),void *progress_opaque);
 /* Launch check against the exact selected completion and a freshly produced,
  * sealed current-PC bundle. Requires all namespace/digest/map bindings as well
  * as fresh local startup hashes. No registration, writes or game operations. */

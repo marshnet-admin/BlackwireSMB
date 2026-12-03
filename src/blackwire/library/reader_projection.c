@@ -13,7 +13,7 @@ static int rp_fail(const char **error,const char *why){if(error)*error=why;retur
 static int rp_hex(const uint8_t hash[32],const char text[65]){static const char digits[]="0123456789abcdef";
     for(unsigned i=0;i<32;i++)if(text[2*i]!=digits[hash[i]>>4]||text[2*i+1]!=digits[hash[i]&15])return -1;return text[64]?-1:0;}
 static int rp_sizes(const size_t sizes[5],size_t *total){
-    const size_t limits[]={384,40u*1024u*1024u,56u+32u*(size_t)BW_MANIFEST_MAX_FILES,56u+32u*(size_t)BW_MANIFEST_MAX_FILES,BW_COMPANION_RECEIPT_LIMIT};
+    const size_t limits[]={384,BW_MANIFEST_MAX_BYTES,56u+32u*(size_t)BW_MANIFEST_MAX_FILES,56u+32u*(size_t)BW_MANIFEST_MAX_FILES,BW_COMPANION_RECEIPT_LIMIT};
     size_t n=BW_READER_PROJECTION_HEADER;
     for(unsigned i=0;i<5;i++){if(!sizes[i]||sizes[i]>limits[i]||sizes[i]>BW_READER_PROJECTION_LIMIT-n)return -1;n+=sizes[i];}
     if(sizes[0]!=384||sizes[1]<BW_MANIFEST_HEADER_SIZE||sizes[2]<56||sizes[3]<56||sizes[4]<BW_COMPANION_HEADER_BYTES)return -1;

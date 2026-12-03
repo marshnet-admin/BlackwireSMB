@@ -263,6 +263,15 @@ assert.strictEqual(rows[1].kind,2);assert.strictEqual(rows[1].sendBytes,undefine
 assert.strictEqual(rows[0].titleId,rows[1].titleId);assert.notStrictEqual(rows[0].name,rows[1].name);
 ''')
 
+    def test_unplayable_installed_console_packages_stay_out_of_the_library(self):
+        self.behavior('''
+const c=catalogFixture();const base=c.items[1];
+c.items.push({...base,id:'pkg:PPSA38500:'+'c'.repeat(64),title:'Console App',titleId:'PPSA38500',source:'/user/app/PPSA38500/app.pkg',kind:3,canPlay:false,cover:'',playReason:'This local source is not yet supported by the native launcher.'});
+c.items.push({...base,id:'pkg:PPSA38501:'+'d'.repeat(64),title:'Playable Package',titleId:'PPSA38501',source:'/user/app/PPSA38501/app.pkg',kind:3,canPlay:true,cover:'',playReason:''});
+c.items.forEach(i=>i.cover='/api/dashboard/cover?id='+i.id);const s={backend:'native',games:[],dashboard:ui.dashboardLibrary(c)};const rows=ui.libraryGames(s);
+assert(!rows.some(r=>r.titleId==='PPSA38500'));assert(rows.some(r=>r.titleId==='PPSA38501'&&r.kind===3));
+''')
+
     def test_combined_actions_use_exact_catalog_identity_and_generation(self):
         self.behavior('''
 const c=ui.dashboardLibrary(catalogFixture());const s={backend:'native',dashboard:c,games:[]};const rows=ui.libraryGames(s);

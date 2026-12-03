@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory(prefix='blackwire-native-local-copy-') as tempo
             path=temp/(str(length)+'-'+kind+'.image')
             if image is not None:path.write_bytes(image)
             modes=['publish-none']
-            if length in (65537,1049307):modes+=['none','write-short','write-eintr','read-short','read-eintr','retained-no-unmapped']
+            if length in (65537,1049307):modes+=['none','write-short','write-eintr','read-short','read-eintr','retained-no-unmapped','resume-partial','discard-partial']
             if length==1049307:
                 modes+=['write-error','write-zero','write-overlong','write-short-current','write-eintr-current','write-short-idle','write-eintr-idle','callback-current-root','callback-idle-root','callback-current-parent','callback-idle-parent','read-error','read-corrupt','file-fsync','consume-corrupt','source-generation','cancel','temp-collision','final-collision','temp-symlink','final-symlink','final-hardlink','mode-change','abrupt-exit','file-substitution','file-hardlink','root-substitution','final-close','cleanup-denied','cleanup-uncertain']
                 if kind in ('folder','pfsc'):modes+=publication_faults

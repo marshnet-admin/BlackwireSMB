@@ -110,6 +110,9 @@ static int bp_source_close(bp_source*){return 0;}
 #define clock_gettime fake_clock_gettime
 #define usleep fake_usleep
 #define getpid fake_getpid
+// The in-game runtime takes large inputs from AMPR's pool; host uses malloc.
+static void *bp_large_alloc(size_t size){return size?std::malloc(size):nullptr;}
+static void bp_large_free(void *p){std::free(p);}
 #include "input-diagnostic-under-test.h"
 #include "home-admission-under-test.h"
 #include "metadata-helpers-under-test.h"

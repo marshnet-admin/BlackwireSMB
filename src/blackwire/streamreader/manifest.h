@@ -8,8 +8,11 @@
 #define BW_MANIFEST_VERSION 2u
 #define BW_MANIFEST_HEADER_SIZE 40u
 #define BW_MANIFEST_RECORD_SIZE 32u
-#define BW_MANIFEST_MAX_FILES 131072u
+/* 262,144 files: very large games (e.g. ~140k-file titles) exceed 131,072. */
+#define BW_MANIFEST_MAX_FILES 262144u
 #define BW_MANIFEST_MAX_PATH_BYTES (32u * 1024u * 1024u)
+/* Largest valid blackwire.files: header, every record and the full path pool. */
+#define BW_MANIFEST_MAX_BYTES (BW_MANIFEST_HEADER_SIZE + BW_MANIFEST_MAX_FILES * BW_MANIFEST_RECORD_SIZE + BW_MANIFEST_MAX_PATH_BYTES)
 #define BW_MANIFEST_MAX_PATH 1017u
 #define BW_MANIFEST_MAX_COMPONENT 255u
 #define BW_MANIFEST_LOCAL 1u

@@ -5,7 +5,7 @@
 
 #define BW_FILES_HANDLE_LIMIT 16u
 #define BW_FILES_PATH_CAPACITY 1024u
-#define BW_FILES_MAX_MANIFEST_BYTES (40u * 1024u * 1024u)
+#define BW_FILES_MAX_MANIFEST_BYTES BW_MANIFEST_MAX_BYTES
 
 struct smb2_context;
 struct smb2fh;

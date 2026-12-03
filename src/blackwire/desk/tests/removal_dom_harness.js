@@ -67,6 +67,21 @@ async function check(){
   const refusal=createPage([nativeState()],'5918','',[blocked]);await settle();open(refusal);
   assert(descendants(current(refusal)).some(n=>n.tagName==='P'&&n.textContent===orphan.items[0].uninstallReason&&!n.hidden&&n.className!=='production-hidden'),'Blocked removal reason must remain visible without a button');
   assert(button(refusal,'Uninstall').hidden);assert.strictEqual(refusal.postCount(),0);
+  /* Interrupted first Send: the same startup-only action is labelled as a
+   * partial-copy removal when the native row reports partialCopy. */
+  const partial=clone(orphan);Object.assign(partial.items[0],{startupReady:false,canPlay:false,canSend:true,uninstallReason:'An earlier Send stopped before finishing. Send files resumes it, or remove the partial copy.'});
+  const partialNative=()=>{const s=nativeState();s.games=[{name:'Backups/Preserved fixture',source:'Backups/Preserved fixture',title:'Preserved fixture',titleId:'PPSA90001',partialCopy:true,prepared:false}];return s;};
+  const discard=createPage(Array.from({length:3},partialNative),'5918','',[partial,clone(partial)]);await settle();open(discard);
+  const partialButton=button(discard,'Remove partial copy');assert(partialButton&&!partialButton.disabled&&!partialButton.hidden,'Partial copy must offer its own removal label');
+  assert(!button(discard,'Send files').disabled,'Partial copy must stay resumable with Send files');
+  partialButton.click();assert.strictEqual(discard.get('confirmRemoval').textContent,'Remove partial copy');
+  assert.strictEqual(discard.get('removalHeading').textContent,'Remove this partial copy?');
+  assert(discard.get('removalDescription').textContent.includes('interrupted Send'));
+  discard.replies.push({status:202,body:{ok:true,accepted:true,id:'b'.repeat(32),phase:'accepted',message:'Partial removal accepted',action:'remove-startup',exitRequested:false}});
+  discard.get('confirmRemoval').click();await settle();assert.strictEqual(discard.postCount(),1);
+  const partialRequest=JSON.parse(discard.calls.find(call=>call.url==='/api/dashboard/action').options.body);
+  assert.strictEqual(partialRequest.action,'remove-startup');assert.strictEqual(partialRequest.confirmedTitleId,'PPSA90001');
+  console.log('Removal DOM: partial-copy label, resumable Send and exact confirmed partial removal passed.');
   console.log('Removal DOM: named default-Cancel confirmation, focus/Back, changed-generation refusal, one exact confirmed POST, durable Removed presentation, Restore without Play/Send and lost-reply no-retry passed, plus separate startup-only confirmation, preserved visible PC source/Send, and always-visible refusal reason. No console actions.');
 }
 check().catch(error=>{console.error(error);process.exitCode=1;});

@@ -77,5 +77,5 @@ int main(int argc,char **argv){
     if(!result)result=generation(p);
     printf("{\"passed\":%s,\"error\":%d,\"containerKind\":%d,\"filesCompared\":%u,\"rangesCompared\":%u,\"bytesCompared\":%" PRIu64 ",\"imageReadCalls\":%" PRIu64 ",\"imageReadBytes\":%" PRIu64 ",\"sequentialCalls\":%" PRIu64 ",\"sequentialBytes\":%" PRIu64 "}\n",
         result?"false":"true",result,p->image.kind,p->files,p->spans,p->compared,p->calls,p->bytes,p->sequence_calls,p->sequence_bytes);
-    if(p->fd>=0)close(p->fd);free(p);return result?1:0;
+    bw_container_close(&p->image);if(p->fd>=0)close(p->fd);free(p);return result?1:0;
 }

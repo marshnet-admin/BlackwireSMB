@@ -1,5 +1,6 @@
 /* Read-only unsigned contiguous PFS namespace/range adapter. Format references
  * and admitted variants are pinned in docs/COMPRESSED-SOURCES.md. */
+#include "large_alloc.h"
 #include "pfs_source.h"
 #include <stdlib.h>
 #include <string.h>
@@ -123,7 +124,7 @@ int bw_pfs_open(struct bw_pfs *p,bw_pfs_pread_fn read_source,void *context,uint6
     uint64_t per=p->block_size/BW_PFS_INODE_BYTES;
     if (inode_blocks!=(inodes+per-1)/per || inode_blocks+2>blocks) return BW_PFS_FORMAT;
     p->inode_count=(uint32_t)inodes;p->inode_blocks=inode_blocks;p->blocks=blocks;
-    extents=calloc(p->inode_count,sizeof *extents);if (!extents) return BW_PFS_MEMORY;
+    extents=bw_large_calloc(p->inode_count,sizeof *extents);if (!extents) return BW_PFS_MEMORY;
     for (uint32_t id=0;id<p->inode_count;id++) {
         struct bw_pfs_inode node;
         result=inode_read(p,id,&node);if (result) goto done;
@@ -156,7 +157,7 @@ int bw_pfs_open(struct bw_pfs *p,bw_pfs_pread_fn read_source,void *context,uint6
     if ((root.mode&TYPE_MASK)!=DIR_TYPE) { result=BW_PFS_FORMAT;goto done; }
     p->ready=1;result=0;
 done:
-    free(extents);if (result) { p->ready=0;p->cache_valid=0; }
+    bw_large_free(extents);if (result) { p->ready=0;p->cache_valid=0; }
     return result;
 }
 struct name_slot { uint64_t hash; uint32_t parent_plus_one,at; };
@@ -191,7 +192,7 @@ static int walk_nodes(struct bw_pfs *p,bw_pfs_visit_fn visit,void *context,uint3
     if (!p || !p->ready) return result;
     p->namespace_validated=0;
     while (capacity<(size_t)p->inode_count*2) capacity*=2;
-    names=calloc(capacity,sizeof *names);visited=calloc((p->inode_count+7)/8,1);
+    names=bw_large_calloc(capacity,sizeof *names);visited=bw_large_calloc((p->inode_count+7)/8,1);
     if (!names || !visited) { result=BW_PFS_MEMORY;goto done; }
     memset(frames,0,sizeof frames);path[0]=0;
     result=inode_read(p,p->root,&frames[0].inode);if (result) goto done;
@@ -241,7 +242,7 @@ static int walk_nodes(struct bw_pfs *p,bw_pfs_visit_fn visit,void *context,uint3
     }
     p->namespace_validated=1;result=0;if (file_count) *file_count=files;
 done:
-    free(names);free(visited);return result;
+    bw_large_free(names);bw_large_free(visited);return result;
 }
 int bw_pfs_walk(struct bw_pfs *p,bw_pfs_visit_fn visit,void *context,uint32_t *count){return walk_nodes(p,visit,context,count,0);}
 int bw_pfs_walk_nodes(struct bw_pfs *p,bw_pfs_visit_fn visit,void *context,uint32_t *count){return walk_nodes(p,visit,context,count,1);}

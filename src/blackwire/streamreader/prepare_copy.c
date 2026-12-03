@@ -23,7 +23,7 @@
 #ifndef BW_COPY_DATA
 #define BW_COPY_DATA "/data/blackwire"
 #endif
-#define CP_MAX_MANIFEST (40u*1024u*1024u)
+#define CP_MAX_MANIFEST BW_MANIFEST_MAX_BYTES
 #define CP_MAX_INDEX (48u*1024u*1024u)
 #define CP_BUFFER (256u*1024u)
 static int (*cp_io_guard)(void *);
@@ -557,6 +557,25 @@ static int cp_status(const struct cp_plan *p,int datafd,const char *phase,const 
 /* The normal Ready-Play admission uses the same complete in-memory format,
  * path/size and hash-slot validation without reopening every prepared file.
  * Strict Send/repair callers continue through cp_index_rows below. */
+/* Files are visited in manifest (path) order, so siblings are consecutive.
+ * Keep their parent open: v2_parent proves each component's canonical identity
+ * when the directory is opened, and release proves it again, instead of
+ * repeating the quadratic realpath walk for every file in a large game. */
+struct cp_parent_cache {int fd;char relative[1024];};
+static int cp_parent_release(const struct cp_plan *p,int root,struct cp_parent_cache *c) {
+  if(c->fd<0)return 0;
+  int bad=!v2_directory_current(&p->cfg,root,c->fd,c->relative);if(close(c->fd))bad=1;c->fd=-1;c->relative[0]=0;
+  return bad?v2_fail("A destination directory changed during traversal"):0;
+}
+static int cp_parent_cached(const struct cp_plan *p,int root,const char *path,struct cp_parent_cache *c,char leaf[256]) {
+  const char *slash=strrchr(path,'/');size_t n=slash?(size_t)(slash-path):0;const char *name=slash?slash+1:path;size_t name_length=strlen(name);
+  if(n>=sizeof c->relative||!name_length||name_length>=256)return v2_fail("A destination path exceeds its manifest limit");
+  if(c->fd>=0&&strlen(c->relative)==n&&!memcmp(c->relative,path,n)){memcpy(leaf,name,name_length+1);return c->fd;}
+  if(cp_parent_release(p,root,c))return -1;
+  char relative[1024];int fd=v2_parent(&p->cfg,root,path,0,leaf,relative);if(fd<0)return fd;
+  if(strlen(relative)!=n||memcmp(relative,path,n)||strcmp(leaf,name)){close(fd);return v2_fail("A destination path is not canonical");}
+  c->fd=fd;memcpy(c->relative,relative,n+1);return fd;
+}
 static int cp_index_rows_mode(struct cp_plan *p,int root,int inspect_files) {
   const uint8_t *b=p->index;size_t size=p->index_size;uint8_t hash[32];cp_sha_bytes(b,size,hash);
   if(size<48||memcmp(hash,p->index_sha,32)||memcmp(b,"AMPRIDX3",8)||cp_u32(b+8)!=3||cp_u32(b+12)!=24||cp_u64(b+16)!=p->manifest.count)return -1;
@@ -564,20 +583,21 @@ static int cp_index_rows_mode(struct cp_plan *p,int root,int inspect_files) {
   uint64_t paths_at=48u+24u*p->manifest.count;
   if(pool>32u*1024u*1024u||paths_at+pool>size||slot_size!=16||slots<2||slots>524288||(slots&(slots-1))||
      slots_at!=((paths_at+pool+15)&~UINT64_C(15))||slots_at+(uint64_t)slots*16!=size)return -1;
-  uint8_t *seen=calloc(p->manifest.count,1);if(!seen)return -1;int bad=0;uint64_t cursor=0;
+  uint8_t *seen=calloc(p->manifest.count,1);if(!seen)return -1;int bad=0;uint64_t cursor=0;struct cp_parent_cache dir={-1,{0}};
   for(uint32_t i=0;i<p->manifest.count&&!bad;i++){
     const uint8_t *entry=b+48u+24u*i;uint32_t offset=cp_u32(entry),length=cp_u32(entry+4);struct bw_manifest_record r;
     if(bw_manifest_get(&p->manifest,i,&r)||offset!=cursor||offset>pool||length>=pool-offset||b[paths_at+offset+length]||length!=6u+r.path_length||
        memcmp(b+paths_at+offset,"/app0/",6)||memcmp(b+paths_at+offset+6,r.path,r.path_length)||cp_u64(entry+8)!=r.size){bad=1;break;}
     if(inspect_files){
-      char leaf[256],parent_rel[1024];int parent=v2_parent(&p->cfg,root,r.path,0,leaf,parent_rel);if(parent<0){bad=1;break;}
+      char leaf[256];int parent=cp_parent_cached(p,root,r.path,&dir,leaf);if(parent<0){bad=1;break;}
       int fd=v2_openat(parent,leaf,O_RDONLY|O_NOFOLLOW|O_NONBLOCK,0);struct stat st;
-      if(fd<0||!v2_directory_current(&p->cfg,root,parent,parent_rel)||cp_regular(parent,leaf,fd,r.size,&st)||(uint64_t)st.st_mtime!=cp_u64(entry+16)||
+      if(fd<0||cp_regular(parent,leaf,fd,r.size,&st)||(uint64_t)st.st_mtime!=cp_u64(entry+16)||
          (strcmp(p->phase,"copy")&&r.flags==BW_MANIFEST_LOCAL&&(bw_startup_mode(r.path)&0111)&&(st.st_mode&0111)!=0111))bad=1;
-      if(fd>=0)close(fd);close(parent);
+      if(fd>=0)close(fd);
     }
     cursor+=(uint64_t)length+1;
   }
+  if(cp_parent_release(p,root,&dir))bad=1;
   if(cursor!=pool)bad=1;
   for(uint64_t i=paths_at+pool;i<slots_at;i++)if(b[i])bad=1;
   /* Prove each hash slot references exactly one matching row, including the

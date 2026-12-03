@@ -92,7 +92,8 @@ int bw_native_job_update(const struct bw_native_job_token *token,const struct bw
     struct bw_native_job_record *job=owned(token);int result=-1;
     if(job&&job->state==BW_JOB_RUNNING&&progress->requests>=job->progress.requests&&progress->entries>=job->progress.entries&&
         progress->pages>=job->progress.pages&&progress->source_bytes>=job->progress.source_bytes&&progress->monotonic_seconds>=job->progress.monotonic_seconds){
-        int log_progress=progress->phase!=job->progress.phase||progress->bytes_done/(16u*1048576u)!=job->progress.bytes_done/(16u*1048576u);
+        int log_progress=progress->phase!=job->progress.phase||progress->bytes_done/(16u*1048576u)!=job->progress.bytes_done/(16u*1048576u)||
+            progress->files_done/10000u!=job->progress.files_done/10000u;
         job->progress=*progress;message(job);result=0;
         if(log_progress)bw_send_log("job-progress","id=%s phase=%u files=%u/%u bytes=%llu/%llu requests=%u entries=%u source_bytes=%llu message=%s",job->id,(unsigned)progress->phase,progress->files_done,progress->files_total,(unsigned long long)progress->bytes_done,(unsigned long long)progress->bytes_total,progress->requests,progress->entries,(unsigned long long)progress->source_bytes,job->message);
     }

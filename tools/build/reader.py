@@ -309,7 +309,7 @@ CXXFLAGS += -DAMPR_EMU_APP0_INDEX_AUTOBUILD=0 -DAMPR_EMU_PACK_WORKERS=2 -DAMPR_E
 $(OBJ)/src/runtime.o: CXXFLAGS += -Wall -Wextra -Werror
 $(OBJ)/bw/%.o: bw/%.c $(BUILD_MAKEFILE) $(BUILD_CONFIG)
 \t@mkdir -p $(dir $@)
-\t$(CC) -std=c11 -DBW_GTA_AUDIO_BOOTSTRAP=1 $(COMMON_FLAGS) -I'''+str(root / "vendor/libsmb2/include")+''' -Wall -Wextra -Werror -Wno-misleading-indentation -Wno-unused-function -MD -MP -c $< -o $@
+\t$(CC) -std=c11 -DBW_GTA_AUDIO_BOOTSTRAP=1 -DBW_READER_LARGE_ALLOC=1 $(COMMON_FLAGS) -I'''+str(root / "vendor/libsmb2/include")+''' -Wall -Wextra -Werror -Wno-misleading-indentation -Wno-unused-function -MD -MP -c $< -o $@
 $(OBJ)/nids/combined.o: $(COMBINED_OBJ) $(RENAME_MAP)
 \t@mkdir -p $(dir $@)
 \tcp $< $@

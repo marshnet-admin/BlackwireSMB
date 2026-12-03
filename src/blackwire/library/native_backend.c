@@ -104,7 +104,7 @@ struct bw_native_backend {
     size_t registration_pending_count;
     int registration_ledger_unknown;
     struct {struct bw_native_removal_selection selected;size_t item;uint64_t generation,epoch;uint32_t revision;
-        unsigned restore,startup_only,state,unknown;enum bw_game_uninstall_phase phase;uint32_t files,total;char message[256];
+        unsigned restore,startup_only,discard,state,unknown;enum bw_game_uninstall_phase phase;uint32_t files,total;char message[256];
         struct bw_game_uninstall_result result;} removing;
 };
 static int registration_waiting(const struct bw_native_backend *p,const char *title){
@@ -250,8 +250,11 @@ static int preparation_upgrade_unmapped(void *opaque,const char *root,const char
     }
     return bw_startup_runtime_unmapped(&upgrade->control,root,title);
 }
+/* Hang guard for one Send. Games with 100,000+ files need more than the
+ * original 30 minutes; cancellation and selection checks still stop it sooner. */
+#define BW_PREPARE_BUDGET_SECONDS (4.0*3600.0)
 static int prepare(void *opaque,struct bw_share_config *config,const struct bw_native_prepare_selection *selection,int (*current)(void *),void *guard,bw_source_observer_fn observe,void *observer,struct bw_native_prepared *out){
-    (void)opaque;int result=BW_SEND_FAILED;struct bw_source_smb source={.deadline=now()+1800,.observe=observe,.observe_opaque=observer};
+    (void)opaque;int result=BW_SEND_FAILED;struct bw_source_smb source={.deadline=now()+BW_PREPARE_BUDGET_SECONDS,.observe=observe,.observe_opaque=observer};
     struct bw_source_provider provider={0};struct bw_container_smb *image=NULL;struct preparation_lease lease={0};struct bw_native_derived_context derived={0};
     struct bw_native_batch_context batch={0};
     struct preparation_upgrade upgrade={.lease=&lease,.provider=&provider};
@@ -296,7 +299,7 @@ static int prepare(void *opaque,struct bw_share_config *config,const struct bw_n
         struct bw_native_prepared existing={0};
         int inspected=bw_native_prepared_inspect(backend_data_root,&selection->identity,&existing);
         if((inspected!=0&&!(inspected==BW_SEND_FAILED&&existing.state==BW_PREPARED_ABSENT))||
-           (existing.state!=BW_PREPARED_ABSENT&&existing.state!=BW_PREPARED_VALID)||
+           (existing.state!=BW_PREPARED_ABSENT&&existing.state!=BW_PREPARED_VALID&&existing.state!=BW_PREPARED_PARTIAL)||
            (existing.prepared_policy&&existing.prepared_policy!=3)){result=BW_SEND_UNCONFIRMED;goto done;}
         plain_folder=1;
     }
@@ -343,7 +346,7 @@ done:
     if(bw_startup_runtime_destroy(&upgrade.control)&&!result)result=BW_SEND_UNCONFIRMED;
     if(bw_native_batch_context_destroy(&batch)&&!result)result=BW_SEND_UNCONFIRMED;
     bw_share_clear(config);if(bw_native_derived_context_destroy(&derived)&&!result)result=BW_SEND_UNCONFIRMED;bw_source_provider_destroy(&provider);
-    if(image){if(image->handle&&bw_container_smb_close(image)&&!result)result=BW_SEND_UNCONFIRMED;free(image);}
+    if(image){if(image->handle&&bw_container_smb_close(image)&&!result)result=BW_SEND_UNCONFIRMED;bw_container_close(&image->container);free(image);}
     if(source.smb)smb2_destroy_context(source.smb);return result;
 }
 
@@ -1238,13 +1241,14 @@ static int state(struct bw_native_backend *p,struct bw_native_response *out){
         registration_ready=i<BW_CATALOG_MAX_ITEMS&&p->home_ready[i]==1;
 #endif
         int can_prepare=prepare_supported&&!reader_reason&&!cleanup_waiting&&!removed&&(!present||!registration_ready)&&p->phase==BACKEND_READY&&!p->stale&&!p->active&&!p->control_release_unknown&&!p->preparation_blocked&&!p->setup_blocked&&p->settings_status==BW_SETUP_VALID&&
-            (!prepared||prepared->state==BW_PREPARED_ABSENT||prepared->state==BW_PREPARED_VALID);
+            (!prepared||prepared->state==BW_PREPARED_ABSENT||prepared->state==BW_PREPARED_VALID||prepared->state==BW_PREPARED_PARTIAL);
         int startup_ready=!build_reason&&!reader_reason&&!cleanup_waiting&&!removed&&p->ops.play&&p->ops.close&&present&&registration_ready&&p->phase==BACKEND_READY&&!p->stale&&!p->control_release_unknown&&!p->setup_blocked&&p->settings_status==BW_SETUP_VALID;
         int can_play=startup_ready&&!reader_reason&&!p->active;
         int can_start=can_play||(!needs_revalidation&&can_prepare&&p->ops.play&&p->ops.close);
         const char *reason=bw_source_catalog_available(item)?"Preparation is unavailable in this development build.":
             item->state==BW_CATALOG_CONTAINER?"This source image is unsupported or its logical game metadata is invalid.":item->state==BW_CATALOG_BAD_PARAM?"The game metadata is missing or invalid.":"The source is linked or unavailable.";
-        if(prepare_supported)reason=can_prepare?"":present?"Startup files are already ready. Choose Play.":p->active?"Wait for the current operation to finish.":p->preparation_blocked?"Refresh to check the unconfirmed preparation before trying again.":
+        int partial=prepared&&prepared->state==BW_PREPARED_PARTIAL;
+        if(prepare_supported)reason=can_prepare?(partial?"An earlier Send stopped before finishing. Send files resumes it; files already on the PS5 are checked and kept.":""):present?"Startup files are already ready. Choose Play.":p->active?"Wait for the current operation to finish.":p->preparation_blocked?"Refresh to check the unconfirmed preparation before trying again.":
             prepared&&prepared->state==BW_PREPARED_INVALID?"The Blackwire console copy needs repair before it can be prepared again.":"Refresh the library and console copy status before preparing.";
         if(build_reason)reason=build_reason;
         if(reader_reason)reason=reader_reason;
@@ -1267,9 +1271,10 @@ static int state(struct bw_native_backend *p,struct bw_native_response *out){
         bw_json_text(&json,",\"status\":");bw_json_string(&json,bw_source_catalog_status(item));
         bw_json_format(&json,",\"bootBytes\":%llu,\"containerBytes\":%llu",(unsigned long long)bw_source_catalog_boot_bytes(item),(unsigned long long)item->container_bytes);
         bw_json_format(&json,",\"cover\":%s,\"sizeKnown\":%s,\"onConsole\":%s,\"prepared\":%s,\"canPrepare\":%s,\"canPlay\":%s,\"canStart\":%s,\"startupReady\":%s,\"preparationReason\":",cached_cover(&p->library,i)?"true":"false",present?"true":"false",
-            owned_prepared?"true":prepared&&prepared->state==BW_PREPARED_ABSENT?"false":"null",present?"true":"false",can_prepare?"true":"false",can_play?"true":"false",can_start?"true":"false",startup_ready?"true":"false");bw_json_string(&json,reason);
+            owned_prepared?"true":prepared&&(prepared->state==BW_PREPARED_ABSENT||prepared->state==BW_PREPARED_PARTIAL)?"false":"null",present?"true":"false",can_prepare?"true":"false",can_play?"true":"false",can_start?"true":"false",startup_ready?"true":"false");bw_json_string(&json,reason);
         bw_json_format(&json,",\"startupUpgradeRequired\":%s",owned_prepared&&prepared->startup_upgrade_required?"true":"false");
         bw_json_format(&json,",\"registrationCleanupPending\":%s",cleanup_waiting?"true":"false");
+        bw_json_format(&json,",\"partialCopy\":%s",partial?"true":"false");
         bw_json_format(&json,",\"setupOnly\":%s",present&&!registration_ready?"true":"false");
 #ifdef BW_HOME_STARTUP
         unsigned home_ready=i<BW_CATALOG_MAX_ITEMS?p->home_ready[i]:0;
@@ -1604,7 +1609,7 @@ static int start_play(struct bw_native_backend *p,const void *body,size_t size,c
     int upgrade=p->library.prepared&&p->library.prepared[item].state==BW_PREPARED_VALID&&p->library.prepared[item].startup_upgrade_required;
     int present=p->library.prepared&&p->library.prepared[item].state==BW_PREPARED_VALID&&!upgrade&&!revalidation_required(p,&p->library.prepared[item]);
     int prepare_needed=!present&&prepare_missing&&p->ops.prepare&&!p->preparation_blocked&&
-        (!p->library.prepared||p->library.prepared[item].state==BW_PREPARED_ABSENT||upgrade);
+        (!p->library.prepared||p->library.prepared[item].state==BW_PREPARED_ABSENT||p->library.prepared[item].state==BW_PREPARED_PARTIAL||upgrade);
     if(!present&&!prepare_needed){reply="{\"error\":\"Prepare or inspect startup files before playing this source\"}";goto done;}
     int loaded=p->ops.read_settings(p->opaque,&config,&generation);settings_adopt(p,loaded,&config,&generation,1);
     if(loaded!=BW_SETUP_VALID||request.settings_revision!=p->settings_revision||!bw_native_setup_generation_equal(&generation,&p->settings_generation))goto done;

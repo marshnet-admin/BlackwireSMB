@@ -1,3 +1,4 @@
+#include "large_alloc.h"
 #include "container_manifest.h"
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +33,7 @@ static int map_file(void *opaque,const char *path,const struct bw_pfs_inode *nod
     return 0;
 }
 void bw_container_manifest_destroy(struct bw_container_manifest *p) {
-    if (p) {free(p->files);memset(p,0,sizeof *p);}
+    if (p) {bw_large_free(p->files);memset(p,0,sizeof *p);}
 }
 static int bind_manifest(struct bw_container_manifest *p,struct bw_container *source,const struct bw_manifest *manifest,int streams_only) {
     if (!p || p->files || !source || !manifest || !manifest->count || manifest->count>BW_MANIFEST_MAX_FILES)
@@ -51,8 +52,8 @@ static int bind_manifest(struct bw_container_manifest *p,struct bw_container *so
     uint32_t capacity=2;
     while (capacity<selected*2) capacity*=2;
     struct mapping map={p,manifest,NULL,capacity,0,0};
-    map.slots=calloc(capacity,sizeof *map.slots);
-    p->files=calloc(manifest->count,sizeof *p->files);
+    map.slots=bw_large_calloc(capacity,sizeof *map.slots);
+    p->files=bw_large_calloc(manifest->count,sizeof *p->files);
     if (!map.slots || !p->files) {result=BW_PFS_MEMORY;goto done;}
     p->source=source;p->session=source->session;p->count=manifest->count;
     p->manifest_checksum=manifest->checksum;p->allocation_bytes=manifest->count*sizeof *p->files;
@@ -70,7 +71,7 @@ static int bind_manifest(struct bw_container_manifest *p,struct bw_container *so
     if (!result && source->session!=p->session) result=BW_CONTAINER_STALE;
     if (!result) result=bw_container_validate(source);
 done:
-    free(map.slots);
+    bw_large_free(map.slots);
     if (result) bw_container_manifest_destroy(p);
     return result;
 }

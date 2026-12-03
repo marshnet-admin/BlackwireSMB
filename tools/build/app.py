@@ -150,8 +150,14 @@ def build(root, out, sdk, dependency, image, runner, jobs=2, host_tests=False, a
         if "-c" in argv:
             # Keep all startup hashes and decoder checks; optimize their pure
             # compute loops as well as the existing local-copy verifier.
+            # Dashboard launch and the library scan parse and hash whole file
+            # maps (166,727 rows for Astro Bot) inside the reader's 20 s home
+            # window, so their manifest/launch units are optimized too.
             compute_units=("/library/native_send.c", "/library/source_prepare.c",
-                           "/library/compressed_data.c", "/streamreader/pfsc_inflate.c")
+                           "/library/compressed_data.c", "/streamreader/pfsc_inflate.c",
+                           "/library/native_launch.c", "/library/native_prepared_target.c",
+                           "/library/native_startup_hint.c", "/streamreader/manifest.c",
+                           "/streamreader/filemap.c")
             if argv[argv.index("-c") + 1].endswith(compute_units):
                 if any(flag.startswith("-O") for flag in argv):
                     raise ValueError("Startup verifier optimization already selected")
@@ -176,6 +182,9 @@ def build(root, out, sdk, dependency, image, runner, jobs=2, host_tests=False, a
         target = "{OUT}/objects/preload-" + name + ".o"
         additional.append({"label": "compile-preload-" + name, "argv": [
             "{SDK}/bin/prospero-clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-g",
+            # Handoff writes and re-hashes the projected reader inputs (tens of
+            # MiB for very large games) inside the reader's home window.
+            *(["-O2"] if name in ("bundle", "handoff", "launch") else []),
             "-DBW_GTA_AUDIO_BOOTSTRAP=1", *(["-DBW_LAUNCH_TIMING=1"] if name == "launch" and diagnostic else []),
             *source_flags(root, sdk), "-I", "{SRC}/streamreader", "-I", "{SRC}/library",
             "-I", "{SDK}/target/user/homebrew/include", "-c", source, "-o", target,
@@ -188,6 +197,8 @@ def build(root, out, sdk, dependency, image, runner, jobs=2, host_tests=False, a
         additional.append({"label": "compile-" + name.replace("_", "-"), "argv": [
             "{SDK}/bin/prospero-clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
             "-Wno-misleading-indentation", "-g",
+            # The companion codec rebuilds and hashes the whole projected map.
+            *(["-O2"] if name in ("source_companions", "reader_projection", "source_namespace") else []),
             "-DBW_HOME_STARTUP=1", "-DBW_WEB_ONLY=1", "-DBW_NATIVE_BACKEND=1",
             "-DBW_NATIVE_PRELOAD=1", "-DBW_NATIVE_PLAYBACK=1", "-DBW_GTA_AUDIO_BOOTSTRAP=1",
             *source_flags(root, sdk), "-I", "{SRC}/library", "-I", "{SRC}/streamreader",

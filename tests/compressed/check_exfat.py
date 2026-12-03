@@ -16,10 +16,34 @@ def main():
     p=subprocess.run(cmd,capture_output=True);(out/'compile.log').write_bytes(p.stdout+p.stderr);p.check_returncode()
     contents={'eboot.bin':b'BLACKWIRE-NONEXECUTABLE-FIXTURE','sce_sys/param.json':b'{"titleId":"PPSA99001"}',
               'assets/bulk.bin':random.Random(829).randbytes(2*1024*1024+317),'assets/zero.bin':b'',
-              'unicode/\u00e9clair.bin':b'unicode-one','unicode/\U0001f680.bin':b'unicode-two'}
+              'unicode/\u00e9clair.bin':b'unicode-one','unicode/\U0001f680.bin':b'unicode-two',
+              'assets/mid.bin':random.Random(830).randbytes(5*4096+1)}
+    # 150 entries need four directory clusters, so 'many' can be fragmented too.
+    contents.update({'many/f%03d.bin'%i:b'many-%03d'%i for i in range(150)})
     image,meta=make_exfat(contents);nofat,_=make_exfat(contents,nofat=True)
+    spread={'assets/bulk.bin','assets/mid.bin','sce_sys/param.json','many','assets'}
+    frag,fmeta=make_exfat(contents,fragmented=spread)
     variants=[('bare',image,True),('pfsc',pfsc(image),True),('wrapped',wrapped(image),True),
-              ('wrapped-plain',wrapped(image,encode=False),True),('nofat',nofat,True)]
+              ('wrapped-plain',wrapped(image,encode=False),True),('nofat',nofat,True),
+              ('fragmented-bare',frag,True),('fragmented-pfsc',pfsc(frag),True),('fragmented-wrapped',wrapped(frag),True)]
+    fbulk=fmeta['nodes']['assets/bulk.bin']['order']
+    def fbroken(label,mutate):
+        bad=bytearray(frag);mutate(bad);variants.append((label,bad,False))
+    # Last cluster links back to the first: a cycle never reaches end-of-chain.
+    fbroken('fragmented-cycle',lambda b:struct.pack_into('<I',b,fmeta['fat']+fbulk[-1]*4,fbulk[0]))
+    # A middle run's cluster is cross-linked into another file's allocation.
+    fmid=fmeta['nodes']['assets/mid.bin']['order']
+    def crosslink(b):
+        struct.pack_into('<I',b,fmeta['fat']+fbulk[10]*4,fmid[0])
+        for i,c in enumerate(fmid):struct.pack_into('<I',b,fmeta['fat']+c*4,fmid[i+1] if i+1<len(fmid) else fbulk[11])
+    fbroken('fragmented-crosslink',crosslink)
+    # Valid-length chains that share bulk's final cluster: only the extent
+    # overlap check can refuse this one.
+    fbroken('fragmented-shared-tail',lambda b:struct.pack_into('<I',b,fmeta['fat']+fmid[-2]*4,fbulk[-1]))
+    def unallocated(b):
+        c=fbulk[200]-2;b[fmeta['bitmap']+c//8]&=~(1<<(c%8))
+    fbroken('fragmented-bitmap-unallocated',unallocated)
+    fbroken('fragmented-chain-escape',lambda b:struct.pack_into('<I',b,fmeta['fat']+fbulk[5]*4,0x0fffff00))
     def broken(label,mutate,repair=None):
         bad=bytearray(image);mutate(bad)
         if repair is not None:entry_checksum(bad,meta['entries'][repair])
@@ -29,7 +53,7 @@ def main():
     broken('backup-checksum',lambda b:b.__setitem__(12*512+100,b[12*512+100]^1))
     broken('entry-checksum',lambda b:b.__setitem__(bulk+8,b[bulk+8]^1))
     broken('root-cycle',lambda b:struct.pack_into('<I',b,meta['fat']+meta['nodes']['']['first']*4,meta['nodes']['']['first']))
-    broken('fragmented',lambda b:struct.pack_into('<I',b,meta['fat']+first*4,first+2))
+    broken('chain-skips-cluster',lambda b:struct.pack_into('<I',b,meta['fat']+first*4,first+2))
     broken('bitmap-unallocated',lambda b:b.__setitem__(meta['bitmap']+(first-2)//8,b[meta['bitmap']+(first-2)//8]&~(1<<((first-2)%8))))
     broken('upcase-checksum',lambda b:b.__setitem__(meta['upcase']+3,b[meta['upcase']+3]^1))
     broken('short-valid-data',lambda b:struct.pack_into('<Q',b,bulk+40,len(contents['assets/bulk.bin'])-1),'assets/bulk.bin')

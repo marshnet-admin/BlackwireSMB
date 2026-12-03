@@ -74,6 +74,25 @@ static int default_remove(void *opaque,const struct bw_native_removal_selection 
     (void)selected;(void)guard;(void)context;(void)observe;(void)observer;(void)startup_only;if(out)memset(out,0,sizeof *out);return -1;
 #endif
 }
+/* Remove an interrupted Send's PARTIAL copy (no receipt, never registered). */
+static void removal_discard_progress(void *v,uint32_t removed){
+    struct removal_default_control *c=v;char message[96];snprintf(message,sizeof message,"Removing the partial copy: %u entries removed.",(unsigned)removed);
+    struct bw_game_uninstall_progress progress={BW_GAME_REMOVE_FILES,removed,0,message};removal_default_observe(c,&progress);
+}
+static int default_discard_partial(const struct bw_native_removal_selection *selected,int (*guard)(void *),void *context,
+    void (*observe)(void *,const struct bw_game_uninstall_progress *),void *observer,struct bw_game_uninstall_result *out){
+    if(!out)return -1;memset(out,0,sizeof *out);
+#if defined(BW_NATIVE_PLAYBACK) && defined(BW_NATIVE_PRELOAD)
+    struct removal_default_control control={guard,context,observe,observer};out->mutation_started=1;
+    int status=bw_native_send_discard_partial(backend_data_root,&selected->identity,removal_default_current,&control,removal_discard_progress,&control);
+    if(status==BW_SEND_BUSY){out->mutation_started=0;out->phase=BW_GAME_REMOVE_ERROR;out->reason="Another Send or removal is running. Try again when it finishes.";return -1;}
+    if(status){out->phase=status==BW_SEND_UNCONFIRMED?BW_GAME_REMOVE_UNKNOWN:BW_GAME_REMOVE_ERROR;
+        out->reason="The partial copy could not be fully removed. Remove partial copy can be repeated; Send files can also resume it.";return -1;}
+    out->phase=BW_GAME_REMOVE_DONE;out->preparation_only=1;out->source_absent=1;out->prepared_record_absent=1;return 0;
+#else
+    (void)selected;(void)guard;(void)context;(void)observe;(void)observer;out->phase=BW_GAME_REMOVE_ERROR;out->reason="Removing a partial copy is unavailable in this build.";return -1;
+#endif
+}
 static int default_uninstall(void *o,const struct bw_native_removal_selection *s,int (*g)(void *),void *c,void (*v)(void *,const struct bw_game_uninstall_progress *),void *x,struct bw_game_uninstall_result *r){return default_remove(o,s,g,c,v,x,r,0);}
 static int default_remove_startup(void *o,const struct bw_native_removal_selection *s,int (*g)(void *),void *c,void (*v)(void *,const struct bw_game_uninstall_progress *),void *x,struct bw_game_uninstall_result *r){return default_remove(o,s,g,c,v,x,r,1);}
 struct removal_restore_guard {const struct bw_native_removal_selection *selected;int (*current)(void *);void *opaque;};
@@ -121,6 +140,14 @@ static int removal_cache(struct bw_native_backend *p,struct bw_native_library *l
     for(size_t i=0;i<library->catalog.count;i++){
         const struct bw_catalog_item *item=library->catalog.items+i;if(!bw_source_catalog_available(item))continue;
         struct bw_provider_binding identity={0};struct bw_native_prepared absent={.state=BW_PREPARED_ABSENT};const struct bw_native_prepared *prepared=library->prepared?library->prepared+i:&absent;
+        if(prepared->state==BW_PREPARED_PARTIAL){
+            /* Interrupted first Send: never registered and no receipt, so the
+             * uninstall probe has nothing to read. Offer only the owned discard. */
+            memset(library->removal+i,0,sizeof *library->removal);
+            library->removal[i].can_remove_startup=p->ops.remove_startup==default_remove_startup;
+            library->removal[i].reason="An earlier Send stopped before finishing. Send files resumes it, or remove the partial copy.";
+            continue;
+        }
         if(bw_source_catalog_binding(&identity,config,item)||p->ops.removal_probe(p->opaque,&identity,prepared,library->removal+i)){memset(library->removal+i,0,sizeof *library->removal);library->removal[i].reason="The exact owned-copy removal metadata is unavailable.";}
     }return 0;
 }
@@ -152,7 +179,25 @@ static void removal_observe(void *opaque,const struct bw_game_uninstall_progress
     pthread_mutex_unlock(&p->lock);
 }
 static void *removal_worker(void *opaque){
-    struct bw_native_backend *p=opaque;struct bw_game_uninstall_result result={0};struct bw_native_removal_selection selected=p->removing.selected;unsigned restore=p->removing.restore,startup_only=p->removing.startup_only;int admitted=!removal_current(p),status=-1;
+    struct bw_native_backend *p=opaque;struct bw_game_uninstall_result result={0};struct bw_native_removal_selection selected=p->removing.selected;unsigned restore=p->removing.restore,startup_only=p->removing.startup_only,discard=p->removing.discard;int admitted=!removal_current(p),status=-1;
+    if(discard){
+        if(admitted)status=default_discard_partial(&selected,removal_current,p,removal_observe,p,&result);
+        if(!status&&removal_current(p))status=-1;
+        pthread_mutex_lock(&p->lock);p->removing.result=result;
+        if(!status){p->removing.state=REMOVAL_DONE;p->removing.phase=BW_GAME_REMOVE_DONE;p->removing.total=p->removing.files;
+            snprintf(p->removing.message,sizeof p->removing.message,"Partial copy removed. Send files to start again.");
+            if(p->library.prepared){memset(p->library.prepared+p->removing.item,0,sizeof *p->library.prepared);p->library.prepared[p->removing.item].state=BW_PREPARED_ABSENT;}
+            if(p->library.removal){memset(p->library.removal+p->removing.item,0,sizeof *p->library.removal);p->library.removal[p->removing.item].reason="No console copy is present.";}
+            revalidation_clear(p,selected.identity.binding.game);p->generation++;
+        }else{
+            /* Discard is repeatable: a failure leaves an owned PARTIAL root
+             * (owner file removed last), so do not latch an unknown block. */
+            p->removing.state=REMOVAL_ERROR;p->removing.phase=BW_GAME_REMOVE_ERROR;
+            snprintf(p->removing.message,sizeof p->removing.message,"%s",result.reason?result.reason:"The selected removal authority changed before mutation.");
+            if(p->library.prepared)p->library.prepared[p->removing.item].state=BW_PREPARED_UNKNOWN;p->stale=1;
+        }
+        p->active=0;pthread_mutex_unlock(&p->lock);return NULL;
+    }
     if(admitted)status=restore?p->ops.restore(p->opaque,&selected,removal_current,p,&result):startup_only?p->ops.remove_startup(p->opaque,&selected,removal_current,p,removal_observe,p,&result):p->ops.uninstall(p->opaque,&selected,removal_current,p,removal_observe,p,&result);
     if(result.release_unknown)status=-1;
     if(!status&&(result.phase!=BW_GAME_REMOVE_DONE||result.registration_confirmed!=(startup_only?0u:1u)||result.preparation_only!=startup_only||result.source_absent!=1||result.prepared_record_absent!=1||result.library_removed!=(restore||startup_only?0u:1u)||result.files_removed>result.files_total||removal_current(p)))status=-1;
@@ -181,10 +226,12 @@ static int removal_action(struct bw_native_backend *p,const char *owner,const vo
     if(item==p->library.catalog.count||!p->library.removal||!bw_source_catalog_available(p->library.catalog.items+item)||registration_waiting(p,p->library.catalog.items[item].title_id)||!(restore?p->library.removal[item].can_restore:startup_only?p->library.removal[item].can_remove_startup:p->library.removal[item].can_uninstall))goto done;
     struct bw_native_removal_selection selected={0};const struct bw_catalog_item *entry=p->library.catalog.items+item;
     if((!restore&&strcmp(request.confirmed_title,entry->title_id))||bw_source_catalog_binding(&selected.identity,&config,entry))goto done;
-    if(p->library.prepared)selected.prepared=p->library.prepared[item];if(!restore&&selected.prepared.state!=BW_PREPARED_VALID)goto done;
+    if(p->library.prepared)selected.prepared=p->library.prepared[item];
+    unsigned discard=startup_only&&selected.prepared.state==BW_PREPARED_PARTIAL;
+    if(!restore&&!discard&&selected.prepared.state!=BW_PREPARED_VALID)goto done;
     selected.connection=connection;selected.startup_only=startup_only;memcpy(selected.operation,owner,33);if(!restore)memcpy(selected.confirmed_title,request.confirmed_title,10);
     if(p->joinable){if(pthread_join(p->worker,NULL)){status=503;goto done;}p->joinable=0;}
-    memset(&p->removing,0,sizeof p->removing);p->removing.selected=selected;p->removing.item=item;p->removing.generation=p->generation;p->removing.epoch=p->play_epoch;p->removing.revision=p->settings_revision;p->removing.restore=restore;p->removing.startup_only=startup_only;p->removing.state=REMOVAL_RUNNING;p->removing.phase=restore?BW_GAME_REMOVE_COMMITTING:BW_GAME_REMOVE_CHECKING;
+    memset(&p->removing,0,sizeof p->removing);p->removing.selected=selected;p->removing.item=item;p->removing.generation=p->generation;p->removing.epoch=p->play_epoch;p->removing.revision=p->settings_revision;p->removing.restore=restore;p->removing.startup_only=startup_only;p->removing.discard=discard;p->removing.state=REMOVAL_RUNNING;p->removing.phase=restore?BW_GAME_REMOVE_COMMITTING:BW_GAME_REMOVE_CHECKING;
     snprintf(p->removing.message,sizeof p->removing.message,"%s",restore?"Restoring this source to the library.":"Checking the selected console copy before removal.");p->worker_kind=restore?WORK_RESTORE:WORK_UNINSTALL;p->active=1;
     if(worker_start(&p->worker,removal_worker,p)){p->active=0;p->removing.state=REMOVAL_ERROR;p->removing.phase=BW_GAME_REMOVE_ERROR;snprintf(p->removing.message,sizeof p->removing.message,"The removal worker could not start.");status=503;goto done;}
     p->joinable=1;status=202;snprintf(accepted,sizeof accepted,"{\"ok\":true,\"operationId\":\"%s\",\"message\":\"%s\"}",owner,restore?"Restoring the selected source visibility":startup_only?"Removing only the exact owned startup copy":"Removing the exact selected PS5 copy");message=accepted;

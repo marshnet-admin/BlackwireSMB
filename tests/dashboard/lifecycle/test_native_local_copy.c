@@ -292,6 +292,36 @@ int main(int argc,char **argv){
     for(uint32_t i=0;i<map.count;i++){struct bw_manifest_record row;C(!bw_manifest_get(&map,i,&row));if(!strcmp(row.path,measured.target)){boot_id=i;C(row.flags==BW_MANIFEST_LOCAL&&row.size==length);}}
     C(boot_id!=UINT32_MAX);char planned[65];for(unsigned i=0;i<32;i++)snprintf(planned+2*i,3,"%02x",provider.bundle.digests[56u+32u*boot_id+i]);C(!strcmp(planned,argv[6]));
     struct bw_native_send_files send={.data_root=argv[4],.game_log=log,.provider=&provider,.current=counted_control_current,.opaque=&context,.idle=counted_idle_current};struct bw_native_prepared prepared={0};
+    if(scenario("resume-partial")||scenario("discard-partial")){
+        /* An interrupted first Send leaves an owned root without a receipt.
+         * It must inspect PARTIAL, resume to VALID, or be discarded to ABSENT. */
+        int discard=scenario("discard-partial");const char *final_mode=measured.mode;measured.mode="write-error";measured.stage=2;
+        int first=bw_native_send_files(&send,&prepared);measured.stage=0;C(first!=0&&measured.fired&&prepared.state==BW_PREPARED_UNKNOWN);
+        struct stat st;C(!lstat(measured.game,&st)&&S_ISDIR(st.st_mode));
+        struct bw_native_prepared seen={0};C(!bw_native_send_inspect(argv[4],&binding,&seen)&&seen.state==BW_PREPARED_PARTIAL&&!strcmp(seen.game,binding.binding.game));
+        measured.mode=final_mode;
+        /* The backend opens a fresh source/provider for every Send. */
+        bw_source_provider_destroy(&provider);memset(&provider,0,sizeof provider);
+        for(unsigned i=0;i<64;i++)if(context.handles[i].fd>=0){close(context.handles[i].fd);context.handles[i].fd=-1;}
+        context.open=0;context.canceled=0;context.changed=0;
+        source=(struct bw_source_smb){.smb=&context,.deadline=now()+600};measured.stage=1;
+        C(!bw_source_provider_prepare_policy(&provider,&binding,&source,image,"cccccccccccccccccccccccccccccccc",32u*1024u*1024u,counted_data_current,&context,BW_SOURCE_PLAN_COMPANIONS_V1));
+        measured.stage=0;C(provider.bundle.ready);
+        if(discard){
+            C(!bw_native_send_discard_partial(argv[4],&binding,current,&context,NULL,NULL));
+            C(lstat(measured.game,&st)<0&&errno==ENOENT);
+            C(!bw_native_send_inspect(argv[4],&binding,&seen)&&seen.state==BW_PREPARED_ABSENT);
+            C(bw_native_send_discard_partial(argv[4],&binding,current,&context,NULL,NULL)!=0);
+        }
+        measured.stage=2;int rc=bw_native_send_files(&send,&prepared);measured.stage=0;
+        if(rc){fprintf(stderr,"partial follow-up send failed mode=%s rc=%d error=%s file=%u op=%s err=%d hash=%d\n",measured.mode,rc,prepare_v2_error,cp_diagnostic.file_id,cp_diagnostic.operation?cp_diagnostic.operation:"",cp_diagnostic.error,cp_diagnostic.hash_flags);}
+        C(!rc&&prepared.state==BW_PREPARED_VALID&&prepared.bytes_verified&&prepared.prepared_policy==3);
+        struct bw_native_prepared verified={0};C(!bw_native_send_verify(argv[4],&binding,current,&context,&verified)&&verified.state==BW_PREPARED_VALID&&verified.bytes_verified);
+        C(bw_native_send_discard_partial(argv[4],&binding,current,&context,NULL,NULL)!=0&&!lstat(measured.final,&st));
+        C(!np_active&&!cp_io_guard);bw_source_provider_destroy(&provider);C(!context.open&&fd_count()==descriptors);free(image);free(input.bytes);
+        printf("{\"passed\":true,\"checks\":%u,\"format\":\"%s\",\"mode\":\"%s\",\"accepted\":false,\"bodyBytes\":%"PRIu64",\"partialInspected\":true,\"partialResumed\":%s,\"partialDiscarded\":%s,\"consoleActions\":0,\"networkActions\":0}\n",
+            checks,argv[1],measured.mode,length,discard?"false":"true",discard?"true":"false");return 0;
+    }
     struct stat retained_before={0};if(scenario("retained-no-unmapped")){measured.stage=0;C(!bw_native_send_files(&send,&prepared)&&prepared.state==BW_PREPARED_VALID);C(!lstat(measured.final,&retained_before));}
     measured.stage=2;int rc=bw_native_send_files(&send,&prepared);measured.stage=0;
     int positive=scenario("none")||scenario("write-short")||scenario("write-eintr")||scenario("read-short")||scenario("read-eintr")||publication_scenario("none")||publication_scenario("write-short")||publication_scenario("write-eintr")||publication_scenario("read-short")||publication_scenario("read-eintr");
@@ -306,6 +336,19 @@ int main(int argc,char **argv){
         C(snprintf(path,sizeof path,"%s/native-prepared/%s/prepared.bin",argv[4],binding.binding.game)>0&&lstat(path,&st)<0&&errno==ENOENT);
         C(snprintf(path,sizeof path,"%s/blackwire.files",measured.game)>0&&lstat(path,&st)<0&&errno==ENOENT);
         C(snprintf(path,sizeof path,"%s/ampr_emu.index",measured.game)>0&&lstat(path,&st)<0&&errno==ENOENT);
+    }
+    if(scenario("none")){
+        /* Light-inspection cache: a repeated inspection returns the same VALID
+         * result, an in-place change to a sealed table is still refused, and
+         * restoring it re-validates instead of serving the stale entry. */
+        struct bw_native_prepared light[4]={0};char index_path[2400];uint8_t byte=0,flipped;
+        C(!bw_native_send_inspect_light(argv[4],&binding,&light[0])&&light[0].state==BW_PREPARED_VALID&&!light[0].bytes_verified);
+        C(!bw_native_send_inspect_light(argv[4],&binding,&light[1])&&light[1].state==BW_PREPARED_VALID&&!memcmp(light[0].record_sha256,light[1].record_sha256,32));
+        C(snprintf(index_path,sizeof index_path,"%s/ampr_emu.index",measured.game)>0);int fd=open(index_path,O_RDWR);C(fd>=0);
+        C(pread(fd,&byte,1,8)==1);flipped=byte^1u;C(pwrite(fd,&flipped,1,8)==1);
+        bw_native_send_inspect_light(argv[4],&binding,&light[2]);C(light[2].state!=BW_PREPARED_VALID);
+        C(pwrite(fd,&byte,1,8)==1);C(!close(fd));
+        C(!bw_native_send_inspect_light(argv[4],&binding,&light[3])&&light[3].state==BW_PREPARED_VALID&&!memcmp(light[0].record_sha256,light[3].record_sha256,32));
     }
     const struct io_metric *temp=&measured.io[2][M_TEMP],*final=&measured.io[2][M_FINAL];uint64_t writes=temp->write_bytes+final->write_bytes,reads=temp->read_bytes+temp->pread_bytes+final->read_bytes+final->pread_bytes;
     if(positive){C(scenario("retained-no-unmapped")?(!measured.provider_copy_calls&&!measured.provider_copy_bytes&&!writes&&reads>=length):(measured.provider_copy_calls==1&&measured.provider_copy_bytes==length));struct stat st;C(!lstat(measured.final,&st)&&S_ISREG(st.st_mode)&&(st.st_mode&07777)==0755&&st.st_nlink==1&&(uint64_t)st.st_size==length);if(scenario("retained-no-unmapped"))C(st.st_dev==retained_before.st_dev&&st.st_ino==retained_before.st_ino&&st.st_mtim.tv_sec==retained_before.st_mtim.tv_sec&&st.st_mtim.tv_nsec==retained_before.st_mtim.tv_nsec&&st.st_ctim.tv_sec==retained_before.st_ctim.tv_sec&&st.st_ctim.tv_nsec==retained_before.st_ctim.tv_nsec);struct bw_native_prepared verified={0};C(!bw_native_send_verify(argv[4],&binding,current,&context,&verified)&&verified.state==BW_PREPARED_VALID&&verified.bytes_verified);}

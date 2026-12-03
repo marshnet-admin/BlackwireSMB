@@ -1,15 +1,53 @@
 #include "native_launch.h"
 #include "native_prepared_target.h"
-#include "../streamreader/filemap.h"
+#include "../streamreader/startup_mode.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+/* Launch selection needs only the map's count, checksum and eboot size.
+ * bw_files_load also resolves and stats every row (realpath + lstat), which
+ * for Astro Bot's 166,727 files exceeded the reader's 20 s home-startup
+ * window before the home worker left phase 1. The map bytes are checked
+ * against prepared.bin by the light inspection before and after this read,
+ * and the reader re-checks each file when it opens it. Startup executables
+ * still need their execute bits, so only those LOCAL rows are stat'ed. */
+static int nl_same(const struct stat *a,const struct stat *b){
+    return a->st_dev==b->st_dev&&a->st_ino==b->st_ino&&a->st_size==b->st_size&&a->st_mtime==b->st_mtime;
+}
+int bw_native_map_load(const char *root,struct bw_native_map *m){
+    memset(m,0,sizeof *m);char path[2048];struct stat root_st,before,opened,after;int fd=-1,result=-1;
+    int n=snprintf(path,sizeof path,"%s/blackwire.files",root);if(n<0||(size_t)n>=sizeof path)return -1;
+    if(lstat(root,&root_st)||!S_ISDIR(root_st.st_mode)||lstat(path,&before)||!S_ISREG(before.st_mode)||before.st_nlink!=1||
+       before.st_dev!=root_st.st_dev||before.st_size<(off_t)BW_MANIFEST_HEADER_SIZE||(uint64_t)before.st_size>BW_MANIFEST_MAX_BYTES)return -1;
+    fd=open(path,O_RDONLY|O_NOFOLLOW);
+    if(fd<0||fstat(fd,&opened)||!S_ISREG(opened.st_mode)||opened.st_nlink!=1||!nl_same(&before,&opened))goto done;
+    size_t size=(size_t)opened.st_size,used=0;m->bytes=malloc(size);if(!m->bytes)goto done;
+    while(used<size){ssize_t got=read(fd,(uint8_t *)m->bytes+used,size-used);if(got<0&&errno==EINTR)continue;if(got<=0)goto done;used+=(size_t)got;}
+    if(fstat(fd,&after)||!nl_same(&opened,&after)||lstat(path,&before)||!nl_same(&after,&before)||bw_manifest_open(&m->manifest,m->bytes,size))goto done;
+    for(uint32_t i=0;i<m->manifest.count;i++){
+        struct bw_manifest_record row;struct stat st;char file[2048];if(bw_manifest_get(&m->manifest,i,&row))goto done;
+        if(row.flags!=BW_MANIFEST_LOCAL||!(bw_startup_mode(row.path)&0111))continue;
+        n=snprintf(file,sizeof file,"%s/%s",root,row.path);
+        if(n<0||(size_t)n>=sizeof file||lstat(file,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1||st.st_dev!=root_st.st_dev||
+           (uint64_t)st.st_size!=row.size||(st.st_mode&0111)!=0111)goto done;
+    }
+    result=0;
+done:
+    if(fd>=0&&close(fd))result=-1;
+    if(result){free(m->bytes);memset(m,0,sizeof *m);}
+    return result;
+}
 static int inspect_expected(const char *base,const struct bw_provider_binding *identity,
     const struct bw_native_prepared *expected,struct bw_native_prepared *out){
-    if(!expected->prepared_policy)return bw_native_send_inspect(base,identity,out);
+    if(!expected->prepared_policy)return bw_native_send_inspect_light(base,identity,out);
     if(expected->prepared_policy==3){
         if(!memchr(expected->prepared_component,0,sizeof expected->prepared_component)||strcmp(expected->prepared_component,identity->binding.game)||
            expected->provenance_size<384||expected->provenance_size>1024u*1024u)return -1;
-        return bw_native_send_inspect(base,identity,out);
+        return bw_native_send_inspect_light(base,identity,out);
     }
     if(expected->prepared_policy==BW_DERIVED_PLAN_POLICY){
         struct bw_native_derived_snapshot snapshot={0};
@@ -32,27 +70,27 @@ int bw_native_launch_selection(const char *base,const struct bw_provider_binding
        !expected||expected->state!=BW_PREPARED_VALID||!run||strnlen(run,33)!=32)return -1;
     const struct bw_source_binding *binding=&identity->binding;
     unsigned nonzero=0;for(unsigned i=0;i<32;i++){if(!strchr("0123456789abcdef",run[i]))return -1;nonzero|=run[i]!='0';}if(!nonzero)return -1;
-    struct bw_native_prepared before={0},after={0};struct bw_files files={0};struct bw_reader_selection selected={0};char root[1024];int result=-1;
+    struct bw_native_prepared before={0},after={0};struct bw_native_map files={0};struct bw_reader_selection selected={0};char root[1024];int result=-1;
     if(inspect_expected(base,identity,expected,&before)||before.state!=BW_PREPARED_VALID||strcmp(expected->game,binding->game)||
        before.prepared_policy!=expected->prepared_policy||strcmp(before.prepared_component,expected->prepared_component)||
        before.provenance_size!=expected->provenance_size||memcmp(before.provenance_sha256,expected->provenance_sha256,32)||
        memcmp(before.record_sha256,expected->record_sha256,32))goto done;
     const char *target=before.prepared_policy?before.prepared_component:binding->game;
-    int n=snprintf(root,sizeof root,"%s/games/%s",base,target);if(n<0||(size_t)n>=sizeof root||bw_files_load(&files,root,"blackwire.files"))goto done;
+    int n=snprintf(root,sizeof root,"%s/games/%s",base,target);if(n<0||(size_t)n>=sizeof root||bw_native_map_load(root,&files))goto done;
     strcpy(selected.source,binding->source);strcpy(selected.game,binding->game);strcpy(selected.title,binding->title);strcpy(selected.run,run);strcpy(selected.binding_hex,binding->game+10);
     for(unsigned i=0;i<32;i++)snprintf(selected.prepared_record_hex+2*i,3,"%02x",before.record_sha256[i]);
-    selected.manifest_count=bw_files_count(&files);selected.manifest_hash=bw_files_checksum(&files);
+    selected.manifest_count=files.manifest.count;selected.manifest_hash=files.manifest.checksum;
     selected.source_kind=(uint32_t)identity->kind;selected.source_policy=identity->policy;
     if(before.prepared_policy){selected.prepared_policy=before.prepared_policy;strcpy(selected.prepared_game,before.prepared_component);
         for(unsigned i=0;i<32;i++)snprintf(selected.provenance_hex+2*i,3,"%02x",before.provenance_sha256[i]);}
-    for(uint32_t i=0;i<selected.manifest_count;i++){struct bw_manifest_record row;if(bw_files_get(&files,i,&row))goto done;if(!strcmp(row.path,"eboot.bin")&&row.flags==BW_MANIFEST_LOCAL)selected.eboot_size=row.size;}
+    for(uint32_t i=0;i<selected.manifest_count;i++){struct bw_manifest_record row;if(bw_manifest_get(&files.manifest,i,&row))goto done;if(!strcmp(row.path,"eboot.bin")&&row.flags==BW_MANIFEST_LOCAL)selected.eboot_size=row.size;}
     if(!selected.eboot_size||selected.eboot_size>UINT64_C(2147483648)||inspect_expected(base,identity,expected,&after)||after.state!=BW_PREPARED_VALID||
        memcmp(before.record_sha256,after.record_sha256,32))goto done;
     char serialized[BW_READER_SELECTION_BYTES+1];size_t serialized_size=0;
     if(bw_reader_selection_serialize(&selected,serialized,sizeof serialized,&serialized_size))goto done;
     *out=selected;result=0;
 done:
-    bw_files_destroy(&files);return result;
+    free(files.bytes);return result;
 }
 
 #include "../streamreader/copy_sha256.h"

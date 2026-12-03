@@ -30,7 +30,13 @@
 #if BP_METADATA_PROFILE != BP_METADATA_PROFILE_STRICT && BP_METADATA_PROFILE != BP_METADATA_PROFILE_ON_OPEN
 #error "Unsupported BP_METADATA_PROFILE"
 #endif
-#define BP_MAP_LIMIT (40u*1024u*1024u)
+#define BP_MAP_LIMIT BW_MANIFEST_MAX_BYTES
+/* Provided by the in-game runtime (AMPR internal pool); absent in host
+ * builds, where the map and lookup use malloc as before. */
+void *bp_large_alloc(size_t) __attribute__((weak));
+void bp_large_free(void *) __attribute__((weak));
+static void *bp_big(size_t size){return bp_large_alloc?bp_large_alloc(size):malloc(size);}
+static void bp_big_free(void *p){if(bp_large_free)bp_large_free(p);else free(p);}
 #define BP_HANDLES 16u
 #define BP_READ_LIMIT (64u*1024u*1024u)
 struct bp_handle {struct smb2fh *fh;struct smb2_stat_64 admitted;uint32_t id;uint64_t age;};
@@ -286,7 +292,7 @@ static int image_fence(struct bp_source *p,int final){
  * and immutable admission so a subsequent job can initialize it afresh. */
 static struct bp_handle *image_open_canceled(struct bp_source *p){
     struct bp_handle *h=&p->handles[0];struct smb2fh *held=h->fh;h->fh=NULL;
-    bw_container_manifest_destroy(&p->image_files);free(p->image);p->image=NULL;
+    bw_container_manifest_destroy(&p->image_files);bw_container_close(p->image);bp_big_free(p->image);p->image=NULL;
     if(held&&close_file(p,held,BP_SOURCE_DISCONNECT_CLOSE))poison(p,BP_SOURCE_DISCONNECT_CLOSE);
     return NULL;
 }
@@ -303,7 +309,7 @@ static struct bp_handle *image_remote(struct bp_source *p,uint32_t id){
         }
         h->fh=open_file(p,p->binding.source);if(!h->fh)return poison(p,BP_SOURCE_OPEN),NULL;
         if(image_fence(p,0))return image_current(p)==BW_CONTAINER_CANCELED?image_open_canceled(p):NULL;
-        p->image=calloc(1,sizeof *p->image);if(!p->image)return poison(p,BP_SOURCE_CONTAINER),NULL;
+        p->image=bp_big(sizeof *p->image);if(p->image)memset(p->image,0,sizeof *p->image);if(!p->image)return poison(p,BP_SOURCE_CONTAINER),NULL;
         struct bw_container_ops ops={image_payload,image_current};
         int result=bw_container_open(p->image,&ops,p,h->admitted.smb2_size);
         if(!result)result=p->projected?bw_container_manifest_bind_streams(&p->image_files,p->image,&p->map):bw_container_manifest_bind(&p->image_files,p->image,&p->map);
@@ -445,7 +451,7 @@ static int source_admit(struct bp_source **out,const void *map,size_t map_size,
        bw_provider_binding_init(&identity,&config,p->selected.source,p->selected.title,(enum bw_provider_kind)p->selected.source_kind)||
        strcmp(identity.binding.game,p->selected.game)||strcmp(identity.binding.game+10,p->selected.binding_hex))goto fail;
     p->binding=identity.binding;
-    p->map_bytes=malloc(map_size);if(!p->map_bytes)goto fail;memcpy(p->map_bytes,map,map_size);
+    p->map_bytes=bp_big(map_size);if(!p->map_bytes)goto fail;memcpy(p->map_bytes,map,map_size);
     if(bw_manifest_open(&p->map,p->map_bytes,map_size)||p->map.count!=p->selected.manifest_count||
        p->map.checksum!=p->selected.manifest_hash)goto fail;
     if(bw_reader_selection_is_projection(&p->selected)){
@@ -455,7 +461,8 @@ static int source_admit(struct bp_source **out,const void *map,size_t map_size,
         bw_reader_projection_clear(&proof);if(bad)goto fail;p->projected=1;
     }
     p->lookup_count=1;while(p->lookup_count<(size_t)p->map.count*2u)p->lookup_count*=2;
-    p->lookup=calloc(p->lookup_count,sizeof *p->lookup);if(!p->lookup)goto fail;
+    if(p->lookup_count>SIZE_MAX/sizeof *p->lookup)goto fail;
+    p->lookup=bp_big(p->lookup_count*sizeof *p->lookup);if(!p->lookup)goto fail;memset(p->lookup,0,p->lookup_count*sizeof *p->lookup);
     unsigned boot=0;
     for(uint32_t i=0;i<p->map.count;i++){
         struct bw_manifest_record row;if(bw_manifest_get(&p->map,i,&row))goto fail;
@@ -606,10 +613,10 @@ int bp_source_disconnect(struct bp_source *p){
         if(p->smb){smb2_destroy_context(p->smb);p->smb=NULL;}
     }
     free(p->scratch);p->scratch=NULL;
-    bw_container_manifest_destroy(&p->image_files);free(p->image);p->image=NULL;
+    bw_container_manifest_destroy(&p->image_files);bw_container_close(p->image);bp_big_free(p->image);p->image=NULL;
     bw_share_clear(&p->config);bw_cache_destroy(&p->cache);p->ready=0;p->failed=1;return result;
 }
-int bp_source_close(struct bp_source *p){if(!p)return 0;int result=bp_source_disconnect(p);free(p->lookup);free(p->map_bytes);memset(p,0,sizeof *p);free(p);return result;}
+int bp_source_close(struct bp_source *p){if(!p)return 0;int result=bp_source_disconnect(p);bp_big_free(p->lookup);bp_big_free(p->map_bytes);memset(p,0,sizeof *p);free(p);return result;}
 uint64_t bp_source_network_bytes(const struct bp_source *p){return p?p->network:0;}
 int bp_source_worker_priority(const struct bp_source *p,int upstream){
     return p&&p->ready&&!p->failed&&p->selected.source_kind==BW_PROVIDER_CONTAINER?700:upstream;

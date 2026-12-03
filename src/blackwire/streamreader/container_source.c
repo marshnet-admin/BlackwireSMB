@@ -135,6 +135,10 @@ int bw_container_read(struct bw_container *p,const char *path,uint64_t at,void *
     return finish(p,result);
 }
 int bw_container_validate(struct bw_container *p) { return begin(p); }
+void bw_container_close(struct bw_container *p) {
+    if (!p) return;
+    ex_release(&p->exfat);p->exfat.ready=0;p->ready=0;
+}
 int bw_container_file_open(struct bw_container *p,const char *path,struct bw_container_file *out) {
     if (!out) return BW_PFS_ARGUMENT;
     memset(out,0,sizeof *out);

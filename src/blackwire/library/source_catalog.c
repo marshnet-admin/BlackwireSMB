@@ -77,7 +77,9 @@ static int logical(void *opaque,const char *path,const struct bw_pfs_inode *node
     if(bw_source_excluded(path))return 0;
     if(node->flags&1u){p->error=BW_PFS_UNSUPPORTED;return -1;}
     size_t n=length+1;
-    if(p->files==BW_MANIFEST_MAX_FILES||n>BW_MANIFEST_MAX_PATH_BYTES-p->path_bytes){p->error=BW_PFS_LIMIT;return -1;}
+    if(p->files==BW_MANIFEST_MAX_FILES||n>BW_MANIFEST_MAX_PATH_BYTES-p->path_bytes){p->error=BW_PFS_LIMIT;
+        bw_send_log("container-refused","fs=catalog reason=%s files=%u pathBytes=%llu name=%.300s",p->files==BW_MANIFEST_MAX_FILES?"too_many_files":"path_bytes",
+            p->files,(unsigned long long)p->path_bytes,path);return -1;}
     p->files++;p->path_bytes+=n;
     if(!strcmp(path,"eboot.bin"))p->boot=*node;
     if(!strcmp(path,"sce_sys/param.json"))p->param=*node;
@@ -151,7 +153,7 @@ done:
         (unsigned long long)image->read_calls,(unsigned long long)image->read_bytes,
         (unsigned long long)image->generation_checks,item->namespace_files,source->deadline);
     if(result){memset(item->title_id,0,sizeof item->title_id);memset(item->title,0,sizeof item->title);item->logical_boot_size=0;}
-    free(json);free(image);return bad;
+    free(json);if(image)bw_container_close(&image->container);free(image);return bad;
 }
 int bw_source_catalog_container_cover(struct bw_source_smb *source,const struct bw_catalog_item *item,size_t limit,void **out,size_t *size){
     if(out)*out=NULL;if(size)*size=0;
@@ -177,7 +179,7 @@ done:
     }
     if(result){free(bytes);if(!source->error)source->error="catalog_image_cover_generation_or_io_failed";}
     else{*out=bytes;*size=(size_t)item->logical_icon_size;}
-    free(image);return result;
+    if(image)bw_container_close(&image->container);free(image);return result;
 }
 static int component(const char *name){size_t n=strlen(name);return n&&n<=240&&!strchr(name,'/')&&!bw_manifest_validate_path(name,n);}
 static int image(const char *name){

@@ -51,5 +51,8 @@ int bw_container_smb_open_owned(struct bw_container_smb *,struct smb2_context **
  * Requests >=64 KiB use the unchanged direct path; DATA workers do not opt in.
  */
 int bw_container_smb_open_owned_metadata(struct bw_container_smb *,struct smb2_context **transport_owner,const char *);
+/* Identity only: the named file and an open handle report the same regular
+ * file (type/ino/size/mtime/ctime) on two named stats. No image bytes read. */
+int bw_container_smb_identity(struct smb2_context *,const char *path,struct smb2_stat_64 *out);
 int bw_container_smb_close(struct bw_container_smb *);
 #endif

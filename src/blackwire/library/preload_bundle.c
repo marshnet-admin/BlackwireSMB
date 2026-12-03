@@ -590,8 +590,43 @@ static const struct pb_pin pu_fw8_fork1={"libSceAmpr.sprx",889232,
  * fw8-rel-37, fw8-dev-38/39). See docs/READER-UPGRADES.md. */
 static const struct pb_pin pu_fw8_fork2={"libSceAmpr.sprx",889616,
     "3fe0a7a45df0e3175370f6578aed690c3064365e2948bd42ace3e527f14e5f75"};
+/* Fork reader allowing '=' in file names, shipped by commit a14cdf1
+ * (fw8-dev-40/41, fw8-rel-40). See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork3={"libSceAmpr.sprx",889616,
+    "1888488bde2623e7cc892a1f0d0c461d58f810c506d9fc3ff6638be3798ca2be"};
+/* Fork reader with the 4 MiB exFAT/PFS directory limit (fw8-dev-42).
+ * See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork4={"libSceAmpr.sprx",889616,
+    "b3f262561efd5698168f1108bfa94a8cd1e71f64fbef105e634741ee4f174aeb"};
+/* Fork reader with fragmented exFAT allocations (fw8-dev-43).
+ * See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork5={"libSceAmpr.sprx",892848,
+    "45c6f40487e57dc9df099dc6ec8bead3b1ac1f8e524664a3e158dd581dfa957b"};
+/* Fork reader with 262,144 exFAT entries (fw8-dev-44).
+ * See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork6={"libSceAmpr.sprx",893056,
+    "eecbe4509f1fb8a77598119f1824ccb86f39b660f59144e53bf2ab1598c04896"};
+/* Fork reader with separate exFAT metadata caches (fw8-dev-45).
+ * See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork7={"libSceAmpr.sprx",893024,
+    "f37f98d276b9f340b16dd6eed442249617376b73532ba78460eaf915844cf4d5"};
+/* Fork reader with 262,144 files per game (fw8-dev-46..50).
+ * See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork8={"libSceAmpr.sprx",893024,
+    "b24bf67b00c8f577f31e8c846a571679a84e953cec6dcd4baf5d938382266046"};
+/* Fork reader with pool-backed large buffers, pool not yet published
+ * (fw8-dev-51). See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork9={"libSceAmpr.sprx",893760,
+    "d24abcdd1b831372fc8a93c318e8eeef7b83bdadfcb8a612b8db14dcf379e995"};
+/* Fork reader with large buffers from the published AMPR internal pool
+ * (fw8-dev-52..55). See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork10={"libSceAmpr.sprx",893968,
+    "43a2cf473f7a8a92ee7505485239bed4c241a0d4d81cc8245a8bf6b3803ec3ad"};
+/* Fork reader with pool-backed projection tables (fw8-dev-56). */
+static const struct pb_pin pu_fw8_fork11={"libSceAmpr.sprx",893920,
+    "09e21540e332f8aa6c13ae1a3bd7a1827066419d3d1cb248daafc1e5f3fe2d41"};
 static int pu_previous_match(uint64_t size,const uint8_t actual[32]){
-    const struct pb_pin *known[]={&pu_previous,&pu_public07,&pu_public09,&pu_public10a,&pu_live10a,&pu_reference348,&pu_home7944,&pu_home_diag7c,&pu_standalone_preview1,&pu_compressed_dev2,&pu_compressed_dev3,&pu_compressed_dev5,&pu_two_sources_dev6,&pu_beta03_2,&pu_fw8_fork1,&pu_fw8_fork2};uint8_t expected[32];
+    const struct pb_pin *known[]={&pu_previous,&pu_public07,&pu_public09,&pu_public10a,&pu_live10a,&pu_reference348,&pu_home7944,&pu_home_diag7c,&pu_standalone_preview1,&pu_compressed_dev2,&pu_compressed_dev3,&pu_compressed_dev5,&pu_two_sources_dev6,&pu_beta03_2,&pu_fw8_fork1,&pu_fw8_fork2,&pu_fw8_fork3,&pu_fw8_fork4,&pu_fw8_fork5,&pu_fw8_fork6,&pu_fw8_fork7,&pu_fw8_fork8,&pu_fw8_fork9,&pu_fw8_fork10,&pu_fw8_fork11};uint8_t expected[32];
     for(unsigned i=0;i<sizeof known/sizeof known[0];i++)
         if(size==known[i]->size&&!pb_hex(known[i]->hex,expected)&&!memcmp(actual,expected,32))return 1;
     return 0;

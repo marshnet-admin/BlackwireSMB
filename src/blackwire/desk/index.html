@@ -393,14 +393,16 @@
       }
       function libraryGames(state) {
         if (!state.dashboard) return state.dashboardRequired ? [] : state.games || [];
-        return state.dashboard.items.map(function (item) {
+        /* Console-installed package apps (kind 3) that Blackwire cannot play
+           are ordinary PS5 apps, not library games; keep them out of the list. */
+        return state.dashboard.items.filter(function (item) {return !(item.kind === 3 && item.canPlay !== true);}).map(function (item) {
           var game={name:item.id,dashboardId:item.id,title:item.title,titleId:item.titleId,source:item.source,kind:item.kind,
             cover:item.cover,canPlay:item.canPlay,canPrepare:item.canSend,startupReady:item.startupReady,playReason:item.playReason,preparationReason:item.sendReason,
             canRemoveStartup:item.canRemoveStartup === true,canUninstall:item.canUninstall === true,removed:item.removed === true,canRestore:item.canRestore === true,uninstallReason:item.uninstallReason || "",restoreReason:item.restoreReason || ""};
           if (item.kind === 1) {
             var binding=/^pc:PPSA[0-9]{5}:[0-9a-f]{64}$/.test(item.id) ? item.id.slice(3).replace(":","_") : "";
             var found=(state.games || []).filter(function (source) {return (source.source || source.name) === item.source && source.titleId === item.titleId && (!source.sourceBinding || !binding || source.sourceBinding === binding);});
-            if (found.length === 1) ["sourceBinding","sourceShare","sourceKind","sendBytes","stayBytes","sizeKnown","onConsole","consoleAllocatedBytes","storageVerifiedAt","consoleStorageUnconfirmed","scanMessage","dashboardLaunchReady","dashboardLaunchReason","setupOnly","prepared"].forEach(function (key) {game[key]=found[0][key];});
+            if (found.length === 1) ["sourceBinding","sourceShare","sourceKind","sendBytes","stayBytes","sizeKnown","onConsole","consoleAllocatedBytes","storageVerifiedAt","consoleStorageUnconfirmed","scanMessage","dashboardLaunchReady","dashboardLaunchReason","setupOnly","prepared","partialCopy"].forEach(function (key) {game[key]=found[0][key];});
             if(item.storageKnown === true){game.sizeKnown=true;game.onConsole=true;game.sendBytes=item.startupBytes;game.stayBytes=item.pcBytes;game.consoleAllocatedBytes=item.consoleAllocatedBytes;game.storageVerifiedAt="preparation";}
             if(game.removed){game.sizeKnown=false;game.onConsole=false;delete game.consoleAllocatedBytes;delete game.storageVerifiedAt;}
           }
@@ -864,6 +866,7 @@
           var startupRemoval=operation.action === "remove-startup",removing=operation.action === "uninstall" || startupRemoval,restoring=operation.action === "restore",removal=operation.removal,detail=operation.message;
           if(removal && removal.observed && (removing || restoring)) {
             var phases=["Checking selected source","Removing registration","Removing console files","Removing preparation record","Updating library","Finished","Removal refused","Checking uncertain result"];
+            if(selected && selected.partialCopy === true && startupRemoval)phases[2]="Removing partial copy";
             detail=phases[removal.phase]+(removal.filesTotal ? " · "+removal.files+" / "+removal.filesTotal+" files" : removal.files ? " · "+removal.files+" files removed" : "")+(operation.message ? ". "+operation.message : "");
           }
           var launchFailed=operation.action === "play" && (operation.phase === "refused" || operation.phase === "stopped" && issue && selected && issue.game === selected.source);
@@ -1140,10 +1143,11 @@
         card.remove.addEventListener("click",function () {
           var available=view.actions(card.game,state,pending);if(!available.canUninstall&&!available.canRemoveStartup)return;
           removalConfirmation={id:card.game.dashboardId,titleId:card.game.titleId,generation:state.dashboard.catalogGeneration,name:name,action:available.canRemoveStartup?"remove-startup":"uninstall"};
-          text(document.getElementById("removalHeading"),available.canRemoveStartup?"Remove only these startup files?":"Uninstall this console copy?");
-          text(document.getElementById("confirmRemoval"),available.canRemoveStartup?"Remove startup files":"Uninstall");
+          var partialCopy=available.canRemoveStartup&&card.game.partialCopy===true;
+          text(document.getElementById("removalHeading"),partialCopy?"Remove this partial copy?":available.canRemoveStartup?"Remove only these startup files?":"Uninstall this console copy?");
+          text(document.getElementById("confirmRemoval"),partialCopy?"Remove partial copy":available.canRemoveStartup?"Remove startup files":"Uninstall");
           text(document.getElementById("removalTitle"),(card.game.title || name)+" · "+card.game.titleId);
-          text(document.getElementById("removalDescription"),available.canRemoveStartup ? "Removes only this Blackwire-owned startup copy and its preparation record. Existing console game metadata, registration, saved games and the PC source are preserved. This does not repair or uninstall the existing console installation." : card.game.kind === 1 ? "Removes this game's prepared console files and registration, and hides this PC source from your library. Your PC backup and saved games remain. Restore is available under Removed."
+          text(document.getElementById("removalDescription"),partialCopy ? "Deletes the unfinished console folder an interrupted Send left behind. Nothing was registered; the PC source and saved games are untouched. Send files can start again afterwards." : available.canRemoveStartup ? "Removes only this Blackwire-owned startup copy and its preparation record. Existing console game metadata, registration, saved games and the PC source are preserved. This does not repair or uninstall the existing console installation." : card.game.kind === 1 ? "Removes this game's prepared console files and registration, and hides this PC source from your library. Your PC backup and saved games remain. Restore is available under Removed."
             : "Removes this selected full console game and its registration. Saved games and other copies remain. Keep another backup if you want to install it again.");
           document.getElementById("removalConfirm").hidden=false;detailsBody.hidden=true;detailsBody.inert=true;
           document.getElementById("cancelRemoval").focus();
@@ -1392,7 +1396,8 @@
           text(card.prepareReason, action.prepareReason);
           card.removalGroup.hidden=!action.uninstallReason && game.canUninstall !== true && game.canRemoveStartup !== true;
           card.remove.hidden=game.canUninstall !== true && game.canRemoveStartup !== true;
-          text(card.remove,game.canRemoveStartup ? "Remove startup files only" : "Uninstall from PS5");card.remove.setAttribute("aria-label",(game.canRemoveStartup ? "Remove only startup files for " : "Uninstall ") + (game.title || game.name));
+          var partialRemoval=game.canRemoveStartup && game.partialCopy === true;
+          text(card.remove,partialRemoval ? "Remove partial copy" : game.canRemoveStartup ? "Remove startup files only" : "Uninstall from PS5");card.remove.setAttribute("aria-label",(partialRemoval ? "Remove the partial copy of " : game.canRemoveStartup ? "Remove only startup files for " : "Uninstall ") + (game.title || game.name));
           control(card.remove,action.canUninstall === true || action.canRemoveStartup === true);text(card.removeReason,action.uninstallReason || "");
           card.restoreGroup.hidden=game.removed !== true;
           card.restore.setAttribute("aria-label","Restore " + (game.title || game.name) + " to library");
@@ -1782,7 +1787,7 @@
         try {body=view.dashboardBody(state,game,action,confirmedTitle);} catch (error) {notice={text:error.message,kind:"bad"};show(state);return;}
         var previousId=state.dashboard.operation.id;
         preparationIssue=null;dismissedSessionKey="";
-        pending={name:game.name,itemId:game.dashboardId,title:game.title,action:action,message:action === "send" ? "Sending startup files for " + game.title + "…" : action === "remove-startup" ? "Removing only startup files for " + game.title + "…" : action === "uninstall" ? "Uninstalling " + game.title + "…" : action === "restore" ? "Restoring " + game.title + " to the library…" : "Starting " + game.title + "…"};
+        pending={name:game.name,itemId:game.dashboardId,title:game.title,action:action,message:action === "send" ? "Sending startup files for " + game.title + "…" : action === "remove-startup" ? (game.partialCopy === true ? "Removing the partial copy of " : "Removing only startup files for ") + game.title + "…" : action === "uninstall" ? "Uninstalling " + game.title + "…" : action === "restore" ? "Restoring " + game.title + " to the library…" : "Starting " + game.title + "…"};
         notice=null;dashboardFlow=null;show(state);
         return view.dashboardPost(body,(state.setup || {}).token,fetch).then(function (reply) {
           browserHandoff.accepted(body,reply);

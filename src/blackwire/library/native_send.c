@@ -175,14 +175,49 @@ done:
 }
 static int ns_inspect_locked(const char *,const struct bw_provider_binding *,const uint8_t *,
     struct bw_source_provider *,int (*)(void *),void *,struct bw_native_prepared *);
+/* Set only while ns_mutex is held. A light inspection keeps every receipt,
+ * root identity, map/digest/index hash and generation-marker check but skips
+ * the per-file filesystem walk (index rows and STREAM placeholders), which on
+ * a ~10k-file game exceeds the reader's 20 s dashboard startup window. Full
+ * inspection still runs for the catalog, Send and every verify path. */
+static int ns_light;
+static void ns_cache_clear(void);
 #include "native_startup_upgrade.c"
+/* Resuming a PARTIAL root (owned, never published): drop the top-level
+ * metadata a run regenerates (run-bound companion receipt and digests, the
+ * map, old run markers and copy temporaries). Game files stay and are
+ * re-verified by preflight/np_copy/np_sparse like any existing file. */
+static int ns_resume_reset(int root){
+    static const char *const leaves[]={"blackwire.generation.digests","blackwire.files",BW_COMPANION_RECEIPT_PATH,"ampr_emu.index"};
+    for(unsigned i=0;i<sizeof leaves/sizeof *leaves;i++){struct stat st;
+        if(cp_fstatat(root,leaves[i],&st,AT_SYMLINK_NOFOLLOW)){if(errno==ENOENT)continue;return -1;}
+        if(!S_ISREG(st.st_mode)||cp_unlinkat(root,leaves[i]))return -1;}
+    int cursor=v2_openat(root,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW,0);DIR *dir=cursor>=0?fdopendir(cursor):NULL;
+    if(!dir){if(cursor>=0)close(cursor);return -1;}
+    char stale[64][96];unsigned count=0;int bad=0;
+    for(;;){errno=0;struct dirent *entry=readdir(dir);if(!entry){if(errno)bad=1;break;}
+        const char *name=entry->d_name;size_t length=strlen(name);
+        int marker=!strncmp(name,BW_GENERATION_PREFIX,sizeof BW_GENERATION_PREFIX-1)&&length>4&&!strcmp(name+length-4,".bin");
+        int temporary=(length>9&&!strcmp(name+length-9,".copy.tmp"))||(!strncmp(name,".blackwire-native-",18)&&length>4&&!strcmp(name+length-4,".tmp"));
+        if(!marker&&!temporary)continue;
+        if(count==64||length>=sizeof stale[0]){bad=1;break;}memcpy(stale[count++],name,length+1);}
+    if(closedir(dir))bad=1;
+    for(unsigned i=0;!bad&&i<count;i++){struct stat st;if(cp_fstatat(root,stale[i],&st,AT_SYMLINK_NOFOLLOW)||!S_ISREG(st.st_mode)||cp_unlinkat(root,stale[i]))bad=1;}
+    return bad||fsync(root)?-1:0;
+}
+/* A resumed Send may find the exact original tables its interrupted run wrote.
+ * Accept only byte-identical files; anything else still refuses. */
+static int ns_file_once(int directory,const char *leaf,const void *bytes,size_t size){
+    struct stat st;if(cp_fstatat(directory,leaf,&st,AT_SYMLINK_NOFOLLOW)==0)return ns_exact(directory,leaf,bytes,size);
+    return errno==ENOENT?us_file(directory,leaf,bytes,size):-1;
+}
 /* A missing native state is not proof that the owned namespace is empty.
  * Reuse the existing root/owner and private retirement predicates read-only;
  * never construct a provider, repeat a move, or adopt a retained generation. */
 static enum bw_prepared_state ns_absence_state(const char *base,const struct bw_provider_binding *identity,
-    const struct bw_json *source_json,int data,const struct prepare_v2 *data_anchor,struct bw_native_prepared *out){
+    const struct bw_json *source_json,int data,const struct prepare_v2 *data_anchor,struct bw_native_prepared *out,int allow_partial){
     char game_path[2048],rollback_path[2048];struct prepare_v2 game_anchor={0},rollback_anchor={0};
-    int game=-1,rollback=-1;enum bw_prepared_state result=BW_PREPARED_UNKNOWN;struct stat named,data_stat;
+    int game=-1,rollback=-1,owned=0;enum bw_prepared_state result=BW_PREPARED_UNKNOWN;struct stat named,data_stat;
     const char *component=identity->binding.game;int n=snprintf(game_path,sizeof game_path,"%s/%s",ns_games_path,component);
     if(n<0||(size_t)n>=sizeof game_path||fstat(data,&data_stat))goto done;
     game=ns_root(game_path,&game_anchor);
@@ -191,13 +226,17 @@ static enum bw_prepared_state ns_absence_state(const char *base,const struct bw_
         result=fstat(game,&held)||held.st_uid!=geteuid()||held.st_dev!=data_stat.st_dev||
             ns_exact(game,"blackwire.generation.owner",source_json->bytes,source_json->used)||
             !v2_root_current(&game_anchor,game)?BW_PREPARED_INVALID:BW_PREPARED_UNKNOWN;
-        goto done;
+        /* Without a receipt, an owned root is only an interrupted Send when
+         * the caller proved the state/source.json side and no retirement of
+         * this game is pending below. */
+        if(result!=BW_PREPARED_UNKNOWN||!allow_partial)goto done;
+        owned=1;
     }
-    if(lstat(game_path,&named)==0||errno!=ENOENT)goto done;
+    else if(lstat(game_path,&named)==0||errno!=ENOENT)goto done;
     n=snprintf(rollback_path,sizeof rollback_path,"%s/%s",base,us_scope_name);
     if(n<0||(size_t)n>=sizeof rollback_path)goto done;
     rollback=ns_root(rollback_path,&rollback_anchor);
-    if(rollback<0){if(lstat(rollback_path,&named)<0&&errno==ENOENT)result=BW_PREPARED_ABSENT;goto final;}
+    if(rollback<0){if(lstat(rollback_path,&named)<0&&errno==ENOENT)result=owned?BW_PREPARED_PARTIAL:BW_PREPARED_ABSENT;goto final;}
     struct stat scope_id;
     if(us_private(rollback,&scope_id)||scope_id.st_dev!=data_stat.st_dev||
        ns_exact(rollback,us_marker_name,us_marker,sizeof us_marker-1))goto done;
@@ -216,9 +255,10 @@ static enum bw_prepared_state ns_absence_state(const char *base,const struct bw_
     if(closedir(directory))bad=1;
     if(bad){out->retirement=BW_RETIRE_RECOVERY_REQUIRED;out->retirement_error="An owned startup retirement is incomplete or unconfirmed; inspect without replay";goto done;}
     if(!v2_root_current(&rollback_anchor,rollback))goto done;
-    result=BW_PREPARED_ABSENT;
+    result=owned?BW_PREPARED_PARTIAL:BW_PREPARED_ABSENT;
 final:
-    if(lstat(game_path,&named)==0||errno!=ENOENT)result=BW_PREPARED_UNKNOWN;
+    if(owned){if(ns_exact(game,"blackwire.generation.owner",source_json->bytes,source_json->used)||!v2_root_current(&game_anchor,game))result=BW_PREPARED_UNKNOWN;}
+    else if(lstat(game_path,&named)==0||errno!=ENOENT)result=BW_PREPARED_UNKNOWN;
 done:
     if(!v2_root_current(data_anchor,data))result=BW_PREPARED_UNKNOWN;
     if(game>=0&&close(game))result=BW_PREPARED_UNKNOWN;
@@ -229,6 +269,7 @@ int bw_native_send_files(const struct bw_native_send_files *request,struct bw_na
     if(result)memset(result,0,sizeof *result);
     if(!request||!result||!request->provider||!request->provider->source||!request->current||!request->game_log)return BW_SEND_FAILED;
     if(pthread_mutex_trylock(&ns_mutex))return BW_SEND_BUSY;
+    ns_cache_clear();
     cp_idle_guard=request->idle;cp_idle_opaque=request->opaque;
     int outcome=BW_SEND_FAILED,lock=-1,scope=-1,games=-1,root=-1,created=0,published=0,observed=0;char state_path[2048],scope_path[2048];
     struct bw_source_smb *source=request->provider->source;
@@ -237,7 +278,7 @@ int bw_native_send_files(const struct bw_native_send_files *request,struct bw_na
     const struct bw_provider_bundle *original_bundle=&request->provider->bundle,*bundle=original_bundle;
     struct bw_provider_bundle physical={0};struct bw_companion_projection *projection=NULL;struct bw_source_companion_namespace *source_namespace=NULL;
     struct ns_operation operation={.request=request,.base=-1,.state=-1,.source_file=-1};struct cp_plan plan={0};struct bw_json identity_json={.maximum=4096};
-    struct np_context copy={.plan=&plan,.source=source,.bundle=bundle,.provider=request->provider,.selection_current=ns_current,.selection=&operation};
+    struct np_context copy={.plan=&plan,.source=source,.bundle=bundle,.provider=request->provider,.selection_current=ns_current,.selection=&operation,.refreshed=-1};
     struct ns_upgrade upgrade=NS_UPGRADE_INIT;
     plan.deadline=source->deadline;
     if(ns_paths(request->data_root,binding,state_path)||!bundle->ready||bw_source_provider_current(request->provider)||strcmp(bundle->source,binding->source)||
@@ -266,7 +307,11 @@ int bw_native_send_files(const struct bw_native_send_files *request,struct bw_na
     games=ns_directory(request->data_root,operation.base,"games",1,&created);if(games<0||ns_current(&operation))goto done;
     root=ns_directory(ns_games_path,games,binding->game,1,&created);if(root<0)goto done;
     if(created){if(cp_blob(&plan.cfg,root,"blackwire.generation.owner",identity_json.bytes,identity_json.used,plan.cfg.run_id,plan.deadline))goto done;}
-    else if(ns_exact(root,"blackwire.generation.owner",identity_json.bytes,identity_json.used))goto done;
+    else{
+        if(ns_exact(root,"blackwire.generation.owner",identity_json.bytes,identity_json.used))goto done;
+        struct stat receipt;int resuming=cp_fstatat(operation.state,"prepared.bin",&receipt,AT_SYMLINK_NOFOLLOW)&&errno==ENOENT;
+        if(resuming&&(ns_current(&operation)||ns_resume_reset(root)))goto done;
+    }
     if(operation.projection_requested){struct stat game_id,state_id;struct bw_source_namespace_view namespaces;
         if(fstat(root,&game_id)||fstat(operation.state,&state_id)||bw_source_companion_namespace_matches(source_namespace,request->provider)||
            bw_source_companion_namespace_view(source_namespace,&namespaces))goto done;
@@ -282,12 +327,12 @@ int bw_native_send_files(const struct bw_native_send_files *request,struct bw_na
         int n=snprintf(physical.selection,sizeof physical.selection,"version=2\nrun_id=%s\ntitle_id=%s\ngame=%s\neboot_size=%"PRIu64"\nmanifest_count=%u\nmanifest_hash=%016"PRIx64"\n",
             plan.cfg.run_id,binding->title,binding->game,boot,physical_map.count,physical_map.checksum);
         if(n<0||(size_t)n>=sizeof physical.selection)goto done;
-        np_active=NULL;memset(&plan,0,sizeof plan);plan.deadline=source->deadline;bundle=&physical;copy.bundle=bundle;copy.projection=projection;copy.source_namespace=source_namespace;
+        np_active=NULL;memset(&plan,0,sizeof plan);plan.deadline=source->deadline;bundle=&physical;copy.bundle=bundle;copy.refreshed=-1;copy.projection=projection;copy.source_namespace=source_namespace;
         if(np_select(&copy))goto done;const char *profile_error=NULL;
         if(bw_native_launch_admission_budget(plan.map,plan.map_size,1,&profile_error)){if(!source->error)source->error=profile_error;v2_fail(profile_error?profile_error:"The projection exceeds the current reader profile limit.");goto done;}
         if(ns_current(&operation)||bw_source_companion_namespace_matches(source_namespace,request->provider))goto done;
-        if(us_file(operation.state,BW_COMPANION_ORIGINAL_MAP_NAME,original.map,original.map_size)||
-           us_file(operation.state,BW_COMPANION_ORIGINAL_DIGEST_NAME,original.digests,original.digest_size)){
+        if(ns_file_once(operation.state,BW_COMPANION_ORIGINAL_MAP_NAME,original.map,original.map_size)||
+           ns_file_once(operation.state,BW_COMPANION_ORIGINAL_DIGEST_NAME,original.digests,original.digest_size)){
             const char *failed="The original companion source tables could not be exclusively written and verified.";
             if(!source->error)source->error=failed;v2_fail(failed);goto done;
         }
@@ -347,11 +392,21 @@ static int ns_inspect_locked(const char *base,const struct bw_provider_binding *
     if(ns_paths(base,binding,state_path)||ns_provider_json(identity,&identity_json))goto done;
     data=ns_root(base,&anchor);if(data<0)goto done;
     int scope_size=snprintf(scope_path,sizeof scope_path,"%s/native-prepared",base);if(scope_size<0||(size_t)scope_size>=sizeof scope_path)goto done;
-    scope=ns_root(scope_path,&scope_anchor);if(scope<0){struct stat st;if(lstat(scope_path,&st)<0&&errno==ENOENT)result->state=ns_absence_state(base,identity,&identity_json,data,&anchor,result);goto done;}
+    scope=ns_root(scope_path,&scope_anchor);if(scope<0){struct stat st;if(lstat(scope_path,&st)<0&&errno==ENOENT)result->state=ns_absence_state(base,identity,&identity_json,data,&anchor,result,0);goto done;}
     if(ns_exact(scope,".blackwire-native-prepared",ns_scope,sizeof ns_scope-1))goto done;
-    state=ns_root(state_path,&state_anchor);if(state<0){struct stat st;if(lstat(state_path,&st)<0&&errno==ENOENT)result->state=ns_absence_state(base,identity,&identity_json,data,&anchor,result);goto done;}
+    state=ns_root(state_path,&state_anchor);if(state<0){struct stat st;if(lstat(state_path,&st)<0&&errno==ENOENT)result->state=ns_absence_state(base,identity,&identity_json,data,&anchor,result,0);goto done;}
     if(ns_exact(state,"source.json",identity_json.bytes,identity_json.used))goto done;
-    int loaded=ns_read(state,"prepared.bin",NS_RECORD_SIZE,&record,&size,NULL);if(loaded==1){result->state=BW_PREPARED_UNKNOWN;goto done;}
+    int loaded=ns_read(state,"prepared.bin",NS_RECORD_SIZE,&record,&size,NULL);
+    if(loaded==1){
+        /* No receipt: an interrupted first Send (PARTIAL), or its root was
+         * already removed (ABSENT). Anything else stays UNKNOWN. */
+        result->state=ns_absence_state(base,identity,&identity_json,data,&anchor,result,1);
+        if(ns_exact(state,"source.json",identity_json.bytes,identity_json.used)||!v2_root_current(&anchor,data)||
+           !v2_root_current(&scope_anchor,scope)||!v2_root_current(&state_anchor,state)||
+           (result->state!=BW_PREPARED_PARTIAL&&result->state!=BW_PREPARED_ABSENT))result->state=BW_PREPARED_UNKNOWN;
+        if(result->state==BW_PREPARED_PARTIAL)snprintf(result->game,sizeof result->game,"%s",binding->game);
+        goto done;
+    }
     if(loaded||size!=NS_RECORD_SIZE||ns_record_valid(record,binding))goto done;
     const uint8_t *r=record;struct stat state_stat,game_stat;
     if(expected){uint8_t actual[32];cp_sha_bytes(record,NS_RECORD_SIZE,actual);if(memcmp(expected,actual,32))goto done;}
@@ -370,7 +425,7 @@ static int ns_inspect_locked(const char *base,const struct bw_provider_binding *
          * grant Play or reinterpret a present/linked root as a missing copy. */
         struct stat named;
         if(!expected&&!source&&!current&&lstat(game_path,&named)<0&&errno==ENOENT){
-            result->state=ns_absence_state(base,identity,&identity_json,data,&anchor,result);
+            result->state=ns_absence_state(base,identity,&identity_json,data,&anchor,result,0);
             if(ns_exact(state,"source.json",identity_json.bytes,identity_json.used)||ns_exact(state,"prepared.bin",record,NS_RECORD_SIZE)||
                 !v2_root_current(&anchor,data)||!v2_root_current(&scope_anchor,scope)||!v2_root_current(&state_anchor,state))result->state=BW_PREPARED_UNKNOWN;
         }
@@ -387,7 +442,8 @@ static int ns_inspect_locked(const char *base,const struct bw_provider_binding *
     uint64_t local=0,remote=0;
     for(uint32_t i=0;i<plan.manifest.count;i++){struct bw_manifest_record row;if(bw_manifest_get(&plan.manifest,i,&row))goto done;if(!strcmp(row.path,"eboot.bin"))plan.cfg.eboot_size=row.size;
         uint64_t *total=row.flags==BW_MANIFEST_LOCAL?&local:&remote;if(row.size>UINT64_C(9007199254740991)-*total)goto done;*total+=row.size;}
-    if(cp_validate_map(&plan)||plan.local_count!=cp_u32(r+272)||local!=cp_u64(r+240)||remote!=cp_u64(r+248)||cp_index_rows(&plan,root)||ns_streams_empty(&plan,root,0))goto done;
+    if(cp_validate_map(&plan)||plan.local_count!=cp_u32(r+272)||local!=cp_u64(r+240)||remote!=cp_u64(r+248)||
+       (ns_light&&!current?cp_index_rows_mode(&plan,root,0):(cp_index_rows(&plan,root)||ns_streams_empty(&plan,root,0))))goto done;
     int projection=ns_companion_state_open(&companions,identity,r,&plan,root,&game_anchor,state,&state_anchor,current,opaque);
     if(projection<0){if(projection==-2)result->state=BW_PREPARED_UNKNOWN;goto done;}
     if(source){
@@ -434,8 +490,100 @@ static int ns_inspect(const char *base,const struct bw_provider_binding *identit
     if(pthread_mutex_trylock(&ns_mutex)){result->state=BW_PREPARED_UNKNOWN;return 0;}
     int rc=ns_inspect_locked(base,identity,expected,source,current,opaque,result);pthread_mutex_unlock(&ns_mutex);return rc;
 }
+/* Light-inspection cache. A light inspection reads only the receipt, state
+ * and owner files, the three tables, the companion receipt/original tables,
+ * the generation marker and the roots, then re-derives everything from those
+ * bytes (several SHA-256 passes and a full companion projection; seconds for
+ * a 166,727-file game on the console). It is repeated by every library scan
+ * and several times per dashboard launch. A VALID result is reused only while
+ * each of those files and roots keeps exactly the same lstat identity
+ * (device, inode, mode, links, owner, size, mtime and ctime with nanoseconds)
+ * as before and after the inspection that produced it. Any write, rename,
+ * replacement, removal or creation of an entry changes a stamp. Send and
+ * discard clear the cache under ns_mutex. Held only while ns_mutex is held. */
+#define NS_STAMPS 15
+#define NS_CACHE_SLOTS 8
+struct ns_stamp {uint64_t dev,ino,size,mtime,mtime_ns,ctime,ctime_ns;uint32_t mode,nlink,uid,missing;};
+struct ns_cache_entry {
+    unsigned used;char base[1024];int kind,policy;struct bw_source_binding binding;
+    struct ns_stamp stamps[NS_STAMPS];struct bw_native_prepared result;
+};
+static struct ns_cache_entry ns_cache[NS_CACHE_SLOTS];static unsigned ns_cache_next;
+static void ns_cache_clear(void){memset(ns_cache,0,sizeof ns_cache);ns_cache_next=0;}
+static void ns_stamp(const char *path,unsigned directory_id_only,struct ns_stamp *out){
+    struct stat st;memset(out,0,sizeof *out);
+    if(lstat(path,&st)){out->missing=errno==ENOENT?1u:2u;return;}
+    out->dev=(uint64_t)st.st_dev;out->ino=(uint64_t)st.st_ino;out->mode=(uint32_t)st.st_mode;out->uid=(uint32_t)st.st_uid;
+    if(directory_id_only)return;
+    out->nlink=(uint32_t)st.st_nlink;out->size=(uint64_t)st.st_size;
+    out->mtime=(uint64_t)st.st_mtim.tv_sec;out->mtime_ns=(uint64_t)st.st_mtim.tv_nsec;
+    out->ctime=(uint64_t)st.st_ctim.tv_sec;out->ctime_ns=(uint64_t)st.st_ctim.tv_nsec;
+}
+static int ns_stamps(const char *base,const struct bw_source_binding *binding,const char *run,struct ns_stamp out[NS_STAMPS]){
+    char state[2048],game[2048],path[2200],marker[64],prepare_run[33];memset(out,0,sizeof(struct ns_stamp)*NS_STAMPS);
+    if(!run||strnlen(run,33)!=32)return -1;memcpy(prepare_run,run,33);
+    int bad=ns_paths(base,binding,state)||bw_generation_name(marker,prepare_run);
+    int n=snprintf(game,sizeof game,"%s/%s",ns_games_path,binding->game);memset(ns_games_path,0,sizeof ns_games_path);
+    if(bad||n<0||(size_t)n>=sizeof game)return -1;
+    const char *state_leaves[]={"prepared.bin","source.json",BW_COMPANION_ORIGINAL_MAP_NAME,BW_COMPANION_ORIGINAL_DIGEST_NAME};
+    const char *game_leaves[]={"blackwire.files","blackwire.generation.digests","ampr_emu.index","blackwire.generation.owner",BW_COMPANION_RECEIPT_PATH,marker};
+    unsigned at=0;ns_stamp(base,1,out+at++);
+    n=snprintf(path,sizeof path,"%s/native-prepared",base);if(n<0||(size_t)n>=sizeof path)return -1;ns_stamp(path,1,out+at++);
+    n=snprintf(path,sizeof path,"%s/native-prepared/.blackwire-native-prepared",base);if(n<0||(size_t)n>=sizeof path)return -1;ns_stamp(path,0,out+at++);
+    ns_stamp(state,0,out+at++);
+    for(unsigned i=0;i<4;i++){n=snprintf(path,sizeof path,"%s/%s",state,state_leaves[i]);if(n<0||(size_t)n>=sizeof path)return -1;ns_stamp(path,0,out+at++);}
+    ns_stamp(game,0,out+at++);
+    for(unsigned i=0;i<6;i++){n=snprintf(path,sizeof path,"%s/%s",game,game_leaves[i]);if(n<0||(size_t)n>=sizeof path)return -1;ns_stamp(path,0,out+at++);}
+    for(unsigned i=0;i<at;i++)if(out[i].missing==2)return -1;
+    return at==NS_STAMPS?0:-1;
+}
+/* The receipt's run names the generation marker. Read it by path; the
+ * inspection itself re-reads and validates the whole receipt. */
+static int ns_receipt_run(const char *base,const struct bw_source_binding *binding,char run[33]){
+    char state[2048],path[2100];uint8_t head[48];memset(run,0,33);
+    int bad=ns_paths(base,binding,state);memset(ns_games_path,0,sizeof ns_games_path);if(bad)return -1;
+    int n=snprintf(path,sizeof path,"%s/prepared.bin",state);if(n<0||(size_t)n>=sizeof path)return -1;
+    int fd=open(path,O_RDONLY|O_NOFOLLOW);if(fd<0)return -1;
+    size_t used=0;while(used<sizeof head){ssize_t got=read(fd,head+used,sizeof head-used);if(got<0&&errno==EINTR)continue;if(got<=0)break;used+=(size_t)got;}
+    close(fd);if(used!=sizeof head)return -1;
+    for(unsigned i=0;i<32;i++){char c=(char)head[16+i];if(!strchr("0123456789abcdef",c)||!c)return -1;run[i]=c;}
+    return 0;
+}
+static int ns_cache_key(const struct ns_cache_entry *e,const char *base,const struct bw_provider_binding *identity){
+    const struct bw_source_binding *a=&e->binding,*b=&identity->binding;
+    return e->used&&!strcmp(e->base,base)&&e->kind==(int)identity->kind&&e->policy==(int)identity->policy&&!memcmp(a->sha256,b->sha256,32)&&
+        !strcmp(a->source,b->source)&&!strcmp(a->game,b->game)&&!strcmp(a->title,b->title);
+}
+/* Called with ns_mutex held for a read-only inspection (no expected record,
+ * source or guard). Returns the cached VALID result, or inspects and caches. */
+static int ns_inspect_cached(const char *base,const struct bw_provider_binding *identity,struct bw_native_prepared *result){
+    const struct bw_source_binding *binding=&identity->binding;size_t base_length=strnlen(base,1024);
+    if(base_length<1024&&memchr(binding->source,0,sizeof binding->source)&&memchr(binding->game,0,sizeof binding->game)&&memchr(binding->title,0,sizeof binding->title)){
+        for(unsigned i=0;i<NS_CACHE_SLOTS;i++){
+            struct ns_cache_entry *e=ns_cache+i;struct ns_stamp now[NS_STAMPS];
+            if(!ns_cache_key(e,base,identity))continue;
+            if(!ns_stamps(base,binding,e->result.run,now)&&!memcmp(now,e->stamps,sizeof now)){*result=e->result;return 0;}
+            memset(e,0,sizeof *e);
+        }
+    }
+    /* Stamp before and after; a write racing the inspection changes one. */
+    struct ns_cache_entry entry={0};struct ns_stamp after[NS_STAMPS];char run[33]={0};
+    int stamped=base_length<1024&&!ns_receipt_run(base,binding,run)&&!ns_stamps(base,binding,run,entry.stamps);
+    int rc=ns_inspect_locked(base,identity,NULL,NULL,NULL,NULL,result);
+    if(rc||!stamped||result->state!=BW_PREPARED_VALID||strncmp(result->run,run,33)||
+       ns_stamps(base,binding,run,after)||memcmp(after,entry.stamps,sizeof after))return rc;
+    entry.used=1;memcpy(entry.base,base,base_length+1);entry.kind=(int)identity->kind;entry.policy=(int)identity->policy;entry.binding=*binding;
+    entry.result=*result;entry.result.bytes_verified=0;
+    ns_cache[ns_cache_next]=entry;ns_cache_next=(ns_cache_next+1)%NS_CACHE_SLOTS;
+    return rc;
+}
 int bw_native_send_inspect(const char *base,const struct bw_provider_binding *identity,struct bw_native_prepared *result){
     return ns_inspect(base,identity,NULL,NULL,NULL,NULL,result);
+}
+int bw_native_send_inspect_light(const char *base,const struct bw_provider_binding *identity,struct bw_native_prepared *result){
+    if(!result)return -1;memset(result,0,sizeof *result);if(!base||!identity)return -1;
+    if(pthread_mutex_trylock(&ns_mutex)){result->state=BW_PREPARED_UNKNOWN;return 0;}
+    ns_light=1;int rc=ns_inspect_cached(base,identity,result);ns_light=0;pthread_mutex_unlock(&ns_mutex);return rc;
 }
 int bw_native_send_verify(const char *base,const struct bw_provider_binding *identity,int (*current)(void *),void *opaque,struct bw_native_prepared *result){
     if(!current){if(result){memset(result,0,sizeof *result);result->state=BW_PREPARED_UNKNOWN;}return -1;}
@@ -453,5 +601,97 @@ int bw_native_send_preflight(const char *base,const struct bw_provider_binding *
        strcmp(source->identity.binding.source,identity->binding.source)||strcmp(source->identity.binding.game,identity->binding.game)||
        strcmp(source->identity.binding.title,identity->binding.title)){if(result){memset(result,0,sizeof *result);result->state=BW_PREPARED_UNKNOWN;}return -1;}
     return ns_inspect(base,identity,expected,source,current,opaque,result);
+}
+struct ns_discard {
+    int (*current)(void *);void *opaque;void (*progress)(void *,uint32_t);void *progress_opaque;
+    dev_t device;uid_t uid;uint32_t removed;
+};
+static int ns_rmdir(int parent,const char *leaf){
+#ifdef BW_COPY_HOST_TEST
+    return unlinkat(parent,leaf,AT_REMOVEDIR);
+#else
+    return (int)cp_at(SYS_unlinkat,parent,(long)leaf,AT_REMOVEDIR,0,0);
+#endif
+}
+static int ns_discard_step(struct ns_discard *d){
+    d->removed++;if(d->removed%512)return 0;
+    if(d->progress)d->progress(d->progress_opaque,d->removed);
+    return d->current(d->opaque)?-1:0;
+}
+/* Depth-first removal below one held directory. Entries are named relative to
+ * held descriptors; links are unlinked, never followed; another device or a
+ * foreign-owned directory stops the walk. Passes repeat because removing
+ * entries while reading a directory may skip some. */
+static int ns_discard_tree(struct ns_discard *d,int directory,unsigned depth,const char *keep){
+    if(depth>64)return -1;
+    for(;;){
+        int cursor=v2_openat(directory,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW,0);if(cursor<0)return -1;
+        DIR *dir=fdopendir(cursor);if(!dir){close(cursor);return -1;}
+        int bad=0;unsigned removed=0;
+        for(;;){
+            errno=0;struct dirent *entry=readdir(dir);if(!entry){if(errno)bad=1;break;}
+            const char *name=entry->d_name;
+            if(!strcmp(name,".")||!strcmp(name,"..")||(keep&&!strcmp(name,keep)))continue;
+            struct stat named;if(cp_fstatat(directory,name,&named,AT_SYMLINK_NOFOLLOW)||named.st_dev!=d->device){bad=1;break;}
+            if(S_ISDIR(named.st_mode)){
+                struct stat held;int child=v2_openat(directory,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW,0);
+                if(child<0||fstat(child,&held)||!v2_identity(&named,&held)||held.st_uid!=d->uid)bad=1;
+                if(!bad)bad=ns_discard_tree(d,child,depth+1,NULL);
+                if(child>=0&&close(child))bad=1;
+                if(!bad&&ns_rmdir(directory,name))bad=1;
+            }else if(cp_unlinkat(directory,name))bad=1;
+            if(bad||ns_discard_step(d)){bad=1;break;}
+            removed++;
+        }
+        if(closedir(dir))bad=1;
+        if(bad)return -1;
+        if(!removed)return 0;
+    }
+}
+int bw_native_send_discard_partial(const char *base,const struct bw_provider_binding *identity,int (*current)(void *),void *opaque,
+    void (*progress)(void *,uint32_t),void *progress_opaque){
+    if(!base||!identity||!current)return BW_SEND_FAILED;
+    if(pthread_mutex_trylock(&ns_mutex))return BW_SEND_BUSY;
+    ns_cache_clear();
+    int outcome=BW_SEND_FAILED,data=-1,lock=-1,games=-1,root=-1,state=-1;char state_path[2048],game_path[2048];
+    struct prepare_v2 data_anchor={0},games_anchor={0},game_anchor={0},state_anchor={0};struct bw_json identity_json={.maximum=4096};
+    struct bw_native_prepared seen={0};struct stat root_id;
+    if(current(opaque))goto done;
+    data=ns_root(base,&data_anchor);if(data<0)goto done;
+    lock=ns_lock(data);if(lock<0){outcome=BW_SEND_BUSY;goto done;}
+    /* Re-prove PARTIAL under the same lock Send takes. */
+    if(ns_inspect_locked(base,identity,NULL,NULL,NULL,NULL,&seen)||seen.state!=BW_PREPARED_PARTIAL||current(opaque))goto done;
+    if(ns_paths(base,&identity->binding,state_path)||ns_provider_json(identity,&identity_json))goto done;
+    int n=snprintf(game_path,sizeof game_path,"%s/%s",ns_games_path,identity->binding.game);if(n<0||(size_t)n>=sizeof game_path)goto done;
+    games=ns_root(ns_games_path,&games_anchor);root=ns_root(game_path,&game_anchor);state=ns_root(state_path,&state_anchor);
+    if(games<0||root<0||state<0||fstat(root,&root_id)||root_id.st_uid!=geteuid()||
+       ns_exact(root,"blackwire.generation.owner",identity_json.bytes,identity_json.used)||ns_exact(state,"source.json",identity_json.bytes,identity_json.used))goto done;
+    struct ns_discard d={current,opaque,progress,progress_opaque,root_id.st_dev,root_id.st_uid,0};
+    if(ns_discard_tree(&d,root,0,"blackwire.generation.owner"))goto done;
+    /* Owner file last: until here the root still inspects as PARTIAL. */
+    if(current(opaque)||!v2_root_current(&game_anchor,root)||!v2_root_current(&games_anchor,games)||
+       ns_exact(root,"blackwire.generation.owner",identity_json.bytes,identity_json.used)||cp_unlinkat(root,"blackwire.generation.owner"))goto done;
+    if(close(root)){root=-1;goto done;}root=-1;
+    if(ns_rmdir(games,identity->binding.game)||fsync(games))goto done;
+    /* State side: only files a first Send writes before its receipt. A later
+     * Send recreates them; unknown leftovers keep the directory. */
+    static const char *const known[]={BW_COMPANION_ORIGINAL_MAP_NAME,BW_COMPANION_ORIGINAL_DIGEST_NAME};
+    for(unsigned i=0;i<sizeof known/sizeof *known;i++)if(cp_unlinkat(state,known[i])&&errno!=ENOENT)goto done;
+    int cursor=v2_openat(state,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW,0);DIR *dir=cursor>=0?fdopendir(cursor):NULL;
+    if(!dir){if(cursor>=0)close(cursor);goto done;}
+    int bad=0;for(;;){errno=0;struct dirent *entry=readdir(dir);if(!entry){if(errno)bad=1;break;}
+        size_t length=strlen(entry->d_name);
+        if(!strncmp(entry->d_name,"prepared.bin.",13)&&length>17&&!strcmp(entry->d_name+length-4,".new")&&cp_unlinkat(state,entry->d_name))bad=1;}
+    if(closedir(dir)||bad)goto done;
+    if(fsync(state))goto done;
+    struct bw_native_prepared after={0};
+    if(ns_inspect_locked(base,identity,NULL,NULL,NULL,NULL,&after)||after.state!=BW_PREPARED_ABSENT)goto done;
+    if(progress)progress(progress_opaque,d.removed);
+    outcome=BW_SEND_OK;
+done:
+    free(identity_json.bytes);
+    if(root>=0&&close(root))outcome=BW_SEND_UNCONFIRMED;if(state>=0&&close(state))outcome=BW_SEND_UNCONFIRMED;if(games>=0&&close(games))outcome=BW_SEND_UNCONFIRMED;
+    if(lock>=0&&close(lock))outcome=BW_SEND_UNCONFIRMED;if(data>=0&&close(data))outcome=BW_SEND_UNCONFIRMED;
+    memset(ns_games_path,0,sizeof ns_games_path);pthread_mutex_unlock(&ns_mutex);return outcome;
 }
 #include "native_launch_admission.c"

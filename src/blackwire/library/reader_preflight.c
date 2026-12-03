@@ -378,6 +378,6 @@ int bw_reader_container_get(struct bw_reader_container *p,struct bw_cache *cache
 int bw_reader_container_close(struct bw_reader_container *p) {
     if(!p)return -1;if(p->busy)return reader_fail(p);
     bw_compressed_stream_destroy(&p->stream);bw_container_manifest_destroy(&p->files);
-    int result=0;if(p->image){result=bw_container_smb_close(p->image);free(p->image);}
+    int result=0;if(p->image){result=bw_container_smb_close(p->image);bw_container_close(&p->image->container);free(p->image);}
     memset(p,0,sizeof *p);return result;
 }

@@ -29,6 +29,9 @@ struct Ops {int(*open)(const char*,int,...);int(*stat)(int,struct stat*);ssize_t
 static int current(void*){return cancel_read?-1:0;}
 #define clock_gettime fake_clock_gettime
 #define usleep fake_usleep
+// The in-game runtime takes large inputs from AMPR's pool; host uses malloc.
+static void *bp_large_alloc(size_t size){return size?std::malloc(size):nullptr;}
+static void bp_large_free(void *p){std::free(p);}
 #include "input-diagnostic-under-test.h"
 #undef clock_gettime
 #undef usleep

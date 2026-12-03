@@ -19,7 +19,7 @@ def ascii_key(text):
 
 def encode(files):
     files = tuple(files)
-    assert 1 <= len(files) <= 131072
+    assert 1 <= len(files) <= 262144
     seen, pool, records = set(), bytearray(), bytearray()
     for row in files:
         assert row.path and not row.path.startswith('/') and '\\' not in row.path

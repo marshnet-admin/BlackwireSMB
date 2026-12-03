@@ -7,7 +7,9 @@
 #define BW_PFS_INODE_BYTES 168u
 #define BW_PFS_MAX_INODES 131072u
 #define BW_PFS_MAX_DEPTH 32u
-#define BW_PFS_MAX_DIRECTORY (1024u * 1024u)
+/* 4 MiB = 131072 32-byte entries, matching BW_PFS_MAX_INODES. Directory
+ * entries are read one at a time, so no memory scales with this. */
+#define BW_PFS_MAX_DIRECTORY (4u * 1024u * 1024u)
 #define BW_PFS_MAX_VOLUME (8ULL << 40)
 
 typedef int (*bw_pfs_pread_fn)(void *, uint64_t, void *, size_t);

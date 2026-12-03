@@ -17,6 +17,7 @@ struct np_context {
     uint64_t local_completed_bytes;
     struct bw_companion_projection *projection;
     struct bw_source_companion_namespace *source_namespace;
+    double refreshed;
 };
 /* One explicit operation owns this translation unit; no detached workers. */
 static struct np_context *np_active;
@@ -24,6 +25,17 @@ static int cp_refresh(const struct cp_plan *p){
     return !np_active||np_active->plan!=p||!np_active->bundle->ready||!cp_alive(p)||
         strcmp(p->selection,np_active->bundle->selection)||!np_active->selection_current||np_active->selection_current(np_active->selection)?
         v2_fail("Native preparation selection changed or expired"):0;
+}
+/* Placeholder and index passes visit every file of the game (166,147 for a
+ * large title). The full selection check runs the idle authority and resolves
+ * the owned roots, so repeat it at most every 250 ms, and on every directory
+ * switch, while the cheap ownership checks still run for every file. Writes
+ * here are empty sparse files; startup-file copies keep their per-write check. */
+static int np_refresh(struct np_context *ctx,int force){
+    struct cp_plan *p=ctx->plan;double at=cp_now();
+    if(!force&&np_active==ctx&&ctx->bundle->ready&&cp_alive(p)&&ctx->refreshed>=0&&at>=ctx->refreshed&&at-ctx->refreshed<0.25)return 0;
+    if(cp_refresh(p)){ctx->refreshed=-1;return -1;}
+    ctx->refreshed=at;return 0;
 }
 static int np_generation(struct np_context *ctx){
     return cp_refresh(ctx->plan)||(ctx->source_namespace?
@@ -100,22 +112,50 @@ done:
     if(fd>=0&&close(fd))bad=1;
     close(parent);return bad?v2_fail("Native startup copy failed verification; existing files were preserved"):0;
 }
-static int np_sparse(struct np_context *ctx,int root,uint32_t id){
+/* STREAM placeholders are empty sized files, created in manifest (path)
+ * order, so siblings arrive consecutively. One parent directory stays open
+ * while its siblings are created: its canonical identity is proved when it is
+ * opened and again when it is released, and the directory is fsynced once at
+ * release rather than twice per file. A placeholder lost to a crash before
+ * that point is caught by the full prepared inspection (STREAM placeholders
+ * are re-checked by size and zero allocation) and the game must be re-sent. */
+struct np_sparse_dir {int fd;char relative[1024];double idle_checked;};
+static int np_sparse_release(struct np_context *ctx,int root,struct np_sparse_dir *dir,int keep){
+    if(dir->fd<0)return 0;
+    int bad=keep&&(!v2_directory_current(&ctx->plan->cfg,root,dir->fd,dir->relative)||fsync(dir->fd));
+    if(close(dir->fd))bad=1;dir->fd=-1;dir->relative[0]=0;
+    return bad?v2_fail("A streamed destination directory changed or could not be synced"):0;
+}
+static int np_sparse_idle(struct np_sparse_dir *dir,int force){
+    double at=cp_now();if(!force&&at>=dir->idle_checked&&at-dir->idle_checked<0.25)return 0;
+    dir->idle_checked=at;return cp_games_stopped(BW_COPY_GAME_LOG);
+}
+static int np_sparse(struct np_context *ctx,int root,uint32_t id,struct np_sparse_dir *dir){
     struct cp_plan *p=ctx->plan;struct bw_manifest_record r;char leaf[256],relative[1024];
-    if(bw_manifest_get(&p->manifest,id,&r)||r.flags!=BW_MANIFEST_STREAM||cp_refresh(p)||cp_games_stopped(BW_COPY_GAME_LOG))return -1;
-    int parent=v2_parent(&p->cfg,root,r.path,1,leaf,relative);if(parent<0)return -1;
+    if(bw_manifest_get(&p->manifest,id,&r)||r.flags!=BW_MANIFEST_STREAM)return -1;
+    const char *slash=strrchr(r.path,'/');size_t parent_length=slash?(size_t)(slash-r.path):0;const char *name=slash?slash+1:r.path;
+    if(parent_length>=sizeof relative||strlen(name)>=sizeof leaf||!*name)return v2_fail("A streamed destination path exceeds its manifest limit");
+    memcpy(relative,r.path,parent_length);relative[parent_length]=0;memcpy(leaf,name,strlen(name)+1);
+    int switched=dir->fd<0||strcmp(dir->relative,relative);
+    if(np_refresh(ctx,switched)||np_sparse_idle(dir,switched))return -1;
+    if(switched){
+        if(np_sparse_release(ctx,root,dir,1))return -1;
+        char opened_leaf[256],opened_relative[1024];int parent=v2_parent(&p->cfg,root,r.path,1,opened_leaf,opened_relative);if(parent<0)return -1;
+        if(strcmp(opened_leaf,leaf)||strcmp(opened_relative,relative)){close(parent);return v2_fail("A streamed destination path is not canonical");}
+        dir->fd=parent;memcpy(dir->relative,relative,parent_length+1);
+    }
+    int parent=dir->fd;
     int fd=v2_openat(parent,leaf,O_RDONLY|O_NOFOLLOW|O_NONBLOCK,0),result=-1;
-    if(fd>=0){result=cp_regular(parent,leaf,fd,r.size,NULL)||!v2_directory_current(&p->cfg,root,parent,relative)?-1:0;close(fd);close(parent);return result;}
-    if(errno!=ENOENT){close(parent);return v2_fail("A streamed destination is linked or unavailable");}
+    if(fd>=0){result=cp_regular(parent,leaf,fd,r.size,NULL)?-1:0;close(fd);return result;}
+    if(errno!=ENOENT)return v2_fail("A streamed destination is linked or unavailable");
     fd=v2_openat(parent,leaf,O_CREAT|O_EXCL|O_NOFOLLOW|O_RDWR,0644);struct stat created,after;int known=fd>=0&&!fstat(fd,&created);
-    if(!known||cp_regular(parent,leaf,fd,0,NULL)||fchmod(fd,0644)||cp_refresh(p)||cp_games_stopped(BW_COPY_GAME_LOG)||
-        ftruncate(fd,(off_t)r.size)||fsync(fd)||cp_regular(parent,leaf,fd,r.size,&after)||!v2_identity(&created,&after)||after.st_blocks||
-        !v2_directory_current(&p->cfg,root,parent,relative)||fsync(parent))goto done;
+    if(!known||cp_regular(parent,leaf,fd,0,NULL)||fchmod(fd,0644)||np_refresh(ctx,0)||
+        ftruncate(fd,(off_t)r.size)||cp_regular(parent,leaf,fd,r.size,&after)||!v2_identity(&created,&after)||after.st_blocks)goto done;
     ctx->sparse_created++;result=0;
 done:
     if(result&&known)cp_cleanup_temp(&p->cfg,root,parent,relative,leaf,fd,&created);
     if(fd>=0&&close(fd))result=-1;
-    close(parent);return result?v2_fail("Sparse placeholder creation failed; existing files were preserved"):0;
+    return result?v2_fail("Sparse placeholder creation failed; existing files were preserved"):0;
 }
 static void np_put32(uint8_t *p,uint32_t v){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(v>>(8*i));}
 static void np_put64(uint8_t *p,uint64_t v){for(unsigned i=0;i<8;i++)p[i]=(uint8_t)(v>>(8*i));}
@@ -128,14 +168,14 @@ static int np_index(struct np_context *ctx,int root){
     if(pool>32u*1024u*1024u||size>CP_MAX_INDEX)return v2_fail("Native index exceeds its bounded size");
     uint8_t *bytes=calloc(1,(size_t)size);if(!bytes)return -1;
     memcpy(bytes,"AMPRIDX3",8);np_put32(bytes+8,3);np_put32(bytes+12,24);np_put64(bytes+16,p->manifest.count);np_put64(bytes+24,pool);np_put64(bytes+32,slots_at);np_put32(bytes+40,16);np_put32(bytes+44,slots);
-    size_t cursor=0;int bad=1;
+    size_t cursor=0;int bad=1;struct cp_parent_cache dir={-1,{0}};
     for(uint32_t i=0;i<p->manifest.count;i++){
-        struct bw_manifest_record r;char leaf[256],relative[1024];if(bw_manifest_get(&p->manifest,i,&r)||cp_refresh(p))goto done;
-        int parent=v2_parent(&p->cfg,root,r.path,0,leaf,relative);if(parent<0)goto done;
+        struct bw_manifest_record r;char leaf[256];if(bw_manifest_get(&p->manifest,i,&r)||np_refresh(ctx,0))goto done;
+        int parent=cp_parent_cached(p,root,r.path,&dir,leaf);if(parent<0)goto done;
         int fd=v2_openat(parent,leaf,O_RDONLY|O_NOFOLLOW|O_NONBLOCK,0);struct stat st;
-        int invalid=fd<0||cp_regular(parent,leaf,fd,r.size,&st)||!v2_directory_current(&p->cfg,root,parent,relative);
+        int invalid=fd<0||cp_regular(parent,leaf,fd,r.size,&st);
         if(fd>=0&&close(fd))invalid=1;
-        close(parent);if(invalid)goto done;
+        if(invalid)goto done;
         uint8_t *row=bytes+48u+24u*i,*path=bytes+paths_at+cursor;uint32_t length=6u+r.path_length;
         memcpy(path,"/app0/",6);memcpy(path+6,r.path,r.path_length);np_put32(row,(uint32_t)cursor);np_put32(row+4,length);np_put64(row+8,r.size);np_put64(row+16,(uint64_t)st.st_mtime);cursor+=length+1;
         uint64_t hash=UINT64_C(1469598103934665603);
@@ -149,8 +189,10 @@ static int np_index(struct np_context *ctx,int root){
         uint8_t *entry=bytes+slots_at+16u*slot;np_put64(entry,hash);np_put32(entry+8,i+1);np_put32(entry+12,duplicate);
         bw_source_smb_progress(ctx->source,BW_SOURCE_INDEXING,i+1,p->manifest.count,0,0);
     }
+    if(cp_parent_release(p,root,&dir))goto done;
     p->index=bytes;p->index_size=(size_t)size;cp_sha_bytes(bytes,p->index_size,p->index_sha);bad=0;
 done:
+    if(dir.fd>=0)close(dir.fd);
     if(bad)free(bytes);return bad?-1:0;
 }
 static int np_select(struct np_context *ctx){
@@ -177,11 +219,13 @@ static int np_execute(struct np_context *ctx,int data,int root){
     }
     if(np_generation(ctx)||cp_blob(&p->cfg,root,"blackwire.files",p->map,p->map_size,p->cfg.run_id,p->deadline))return -1;
     uint32_t sparse_verified=0;bw_source_smb_progress(ctx->source,BW_SOURCE_SPARSE,0,ctx->bundle->map.stream_count,0,0);
+    struct np_sparse_dir dir={-1,{0},-1};
     for(uint32_t i=0;i<p->manifest.count;i++){
-        struct bw_manifest_record r;if(bw_manifest_get(&p->manifest,i,&r))return -1;
-        if(r.flags==BW_MANIFEST_STREAM){if(np_sparse(ctx,root,i))return -1;
+        struct bw_manifest_record r;if(bw_manifest_get(&p->manifest,i,&r)){np_sparse_release(ctx,root,&dir,0);return -1;}
+        if(r.flags==BW_MANIFEST_STREAM){if(np_sparse(ctx,root,i,&dir)){np_sparse_release(ctx,root,&dir,0);return -1;}
             bw_source_smb_progress(ctx->source,BW_SOURCE_SPARSE,++sparse_verified,ctx->bundle->map.stream_count,0,0);}
     }
+    if(np_sparse_release(ctx,root,&dir,1)||(sparse_verified&&np_sparse_idle(&dir,1)))return -1;
     if(np_generation(ctx)||v2_copy(p->phase,sizeof p->phase,"index")||np_index(ctx,root))return -1;
     bw_source_smb_progress(ctx->source,BW_SOURCE_INDEX_VERIFY,0,p->manifest.count,0,0);
     if(cp_index_rows(p,root))return -1;

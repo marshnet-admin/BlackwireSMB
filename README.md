@@ -145,7 +145,7 @@ No manually created `/data/shadowmount/fakelib` pack is required by the current 
 ## Current limits
 
 - Only the recorded **13.00-family** environment is console-qualified. The issue reporter's **10.01** environment remains unverified; no claim is made that every step-7/8/9 failure is repaired.
-- The documented contiguous exFAT and unsigned D32 PFS/PFSC layouts are supported. Signed/encrypted PFS, fragmented/scattered allocations, wide PFS inodes and individually compressed inner files remain unsupported. Report an image's admission reason rather than assuming all `.ffpfsc` files share one format.
+- The documented exFAT (contiguous or fragmented) and unsigned D32 PFS/PFSC layouts are supported. Signed/encrypted PFS, scattered PFS allocations, wide PFS inodes and individually compressed inner files remain unsupported. Report an image's admission reason rather than assuming all `.ffpfsc` files share one format.
 - Both shares use the same server and account. Share names and file access must match Windows configuration.
 - Ready, a menu and controllable gameplay are different results. Earlier GTA V/RE7 gameplay applies to those earlier artifacts; current exact-artifact observations are recorded separately.
 - Unknown/interrupted operations require their actual state to be resolved. Do not delete journals, registration records or unrelated installations to force a retry.

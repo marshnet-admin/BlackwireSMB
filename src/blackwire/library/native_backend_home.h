@@ -27,6 +27,7 @@ struct home_worker {
 };
 static void home_phase(struct home_worker *h,unsigned phase,const char *message){
     double at=now();printf("[BWHOME1] phase=%u pid=%d elapsedMs=%.0f\n",phase,h->birth.pid,at>=h->began?(at-h->began)*1000:0);
+    bw_send_log("home-phase","phase=%u pid=%d elapsedMs=%.0f leftMs=%.0f",phase,h->birth.pid,at>=h->began?(at-h->began)*1000:0,(h->deadline-at)*1000);
     pthread_mutex_lock(&h->backend->lock);snprintf(h->backend->playing.message,sizeof h->backend->playing.message,"%s",message);pthread_mutex_unlock(&h->backend->lock);
 }
 static int home_lease(void *opaque){
@@ -183,6 +184,7 @@ track:
     if(bw_native_launch_admission_close(&h->startup))release_unknown=1;
     BW_LT_LEAVE(home_timing,result);
     pthread_mutex_lock(&p->lock);
+    {double at=now();bw_send_log("home-end","result=%d elapsedMs=%.0f leftMs=%.0f failure=%.200s",result,at>=h->began?(at-h->began)*1000:0,(h->deadline-at)*1000,failure?failure:"none");}
     if(failure){snprintf(p->playing.phase,sizeof p->playing.phase,"unknown");snprintf(p->playing.message,sizeof p->playing.message,"%s",failure);play_failure_locked(p,failure);}
     else{strcpy(p->playing.phase,"running");p->playing.launch_seen=1;p->playing.reader_started=1;if(p->playing.item<BW_CATALOG_MAX_ITEMS)p->home_ready[p->playing.item]=1;}
     pthread_mutex_unlock(&p->lock);

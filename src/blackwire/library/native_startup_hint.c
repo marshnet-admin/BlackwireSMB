@@ -4,7 +4,8 @@
 #include "native_startup_hint.h"
 #include "native_project_recipe.h"
 #include "source_plan.h"
-#include "../streamreader/filemap.h"
+#include "native_launch.h"
+#include <stdlib.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -41,13 +42,15 @@ int bw_native_legacy_startup_upgrade(const char *base,const struct bw_provider_b
     if(!base||!identity||!prepared||prepared->state!=BW_PREPARED_VALID||prepared->prepared_policy||
         (identity->kind!=BW_PROVIDER_FOLDER&&identity->kind!=BW_PROVIDER_CONTAINER)||strcmp(identity->binding.game,prepared->game))return -1;
     char root[1024];int n=snprintf(root,sizeof root,"%s/games/%s",base,prepared->game);if(n<0||(size_t)n>=sizeof root)return -1;
-    struct bw_files files={0};int result=-1;unsigned upgrade=0;
+    struct bw_native_map files={0};int result=-1;unsigned upgrade=0;
 #ifndef BW_NATIVE_PRELOAD
     unsigned commands=0;
 #endif
-    if(bw_files_load(&files,root,"blackwire.files"))goto done;
-    for(uint32_t i=0;i<bw_files_count(&files);i++){
-        struct bw_manifest_record row;if(bw_files_get(&files,i,&row))goto done;
+    /* Rows only: the light inspection below binds these bytes to the receipt.
+     * A per-row realpath/lstat walk made each scan take minutes on large games. */
+    if(bw_native_map_load(root,&files))goto done;
+    for(uint32_t i=0;i<files.manifest.count;i++){
+        struct bw_manifest_record row;if(bw_manifest_get(&files.manifest,i,&row))goto done;
         if(row.flags==BW_MANIFEST_STREAM&&bw_source_startup_metadata(row.path,row.size))upgrade=1;
 #ifndef BW_NATIVE_PRELOAD
         if(!command_name(row.path))continue;
@@ -56,14 +59,14 @@ int bw_native_legacy_startup_upgrade(const char *base,const struct bw_provider_b
         n=snprintf(path,sizeof path,"%s/%s",root,row.path);if(n<0||(size_t)n>=sizeof path||read_command(path,row.size,bytes))goto done;
         int parsed=bw_native_project_command(bytes,(size_t)row.size,requested,destination);
         if(parsed<0){upgrade=1;continue;}if(!parsed)continue;
-        int present=0;for(uint32_t j=0;j<bw_files_count(&files);j++){struct bw_manifest_record target;if(bw_files_get(&files,j,&target))goto done;
+        int present=0;for(uint32_t j=0;j<files.manifest.count;j++){struct bw_manifest_record target;if(bw_manifest_get(&files.manifest,j,&target))goto done;
             if(!strcmp(target.path,destination)&&target.flags==BW_MANIFEST_LOCAL&&target.size){present=1;break;}}
         if(!present)upgrade=1;
 #endif
     }
     struct bw_native_prepared after={0};
-    if(bw_native_send_inspect(base,identity,&after)||after.state!=BW_PREPARED_VALID||memcmp(after.record_sha256,prepared->record_sha256,32))goto done;
+    if(bw_native_send_inspect_light(base,identity,&after)||after.state!=BW_PREPARED_VALID||memcmp(after.record_sha256,prepared->record_sha256,32))goto done;
     *out=upgrade;result=0;
 done:
-    bw_files_destroy(&files);return result;
+    free(files.bytes);return result;
 }

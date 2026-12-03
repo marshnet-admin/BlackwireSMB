@@ -122,7 +122,7 @@ static int ns_upgrade_begin(struct ns_operation *o,const struct cp_plan *next,st
     if(ns_paths(o->request->data_root,&identity->binding,state_path))goto done;
     cp_io_guard=ns_current;cp_io_opaque=o;
     if(old.state!=BW_PREPARED_VALID){
-        if(o->projection_requested&&old.state!=BW_PREPARED_ABSENT){us_fail(u,"The existing companion preparation is partial or unconfirmed; inspect it before creating a new projection.");goto done;}
+        if(o->projection_requested&&old.state!=BW_PREPARED_ABSENT&&old.state!=BW_PREPARED_PARTIAL){us_fail(u,"The existing companion preparation is partial or unconfirmed; inspect it before creating a new projection.");goto done;}
         bad=0;goto done;
     }
     int n=snprintf(u->game_path,sizeof u->game_path,"%s/games/%s",o->request->data_root,identity->binding.game);

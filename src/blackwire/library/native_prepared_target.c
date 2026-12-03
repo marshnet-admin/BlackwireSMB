@@ -37,6 +37,11 @@ int bw_native_prepared_from_batch(const struct bw_native_batch_prepared *in,stru
        !in->terminal_size||in->terminal_size>BW_BATCH_TERMINAL_LIMIT||memcmp(in->terminal_sha256,in->base.record_sha256,32))return -1;
     *out=in->base;return 0;
 }
+/* Library scan and prepare gates. The ordinary inspector runs in light mode:
+ * receipt, tables, index, companions, marker and roots are all validated, but
+ * the per-file open/stat walk is skipped (minutes for a 166,727-file game).
+ * Send, setup registration and Play verification keep the full checks, and
+ * the reader re-checks each file when the game opens it. */
 int bw_native_prepared_inspect(const char *base,const struct bw_provider_binding *identity,struct bw_native_prepared *out){
     if(!out)return -1;memset(out,0,sizeof *out);out->state=BW_PREPARED_UNKNOWN;
     if(!base||!identity)return -1;
@@ -61,7 +66,7 @@ int bw_native_prepared_inspect(const char *base,const struct bw_provider_binding
          * remains authoritative. Its reload never grants bytes_verified.
          * Packed startup hints belong to the late-reader engine pipeline and
          * must not classify streamed archive contents as missing LOCAL files. */
-        result=bw_native_send_inspect(base,identity,out);
+        result=bw_native_send_inspect_light(base,identity,out);
         if(!result&&out->state==BW_PREPARED_VALID){
             if(out->prepared_policy==3){
                 if(ordinary_projection(identity,out)){out->state=BW_PREPARED_UNKNOWN;return -1;}
@@ -115,7 +120,7 @@ int bw_native_prepared_inspect(const char *base,const struct bw_provider_binding
          * retain the UNKNOWN sentinel above and cannot become absence. */
         bw_native_derived_snapshot_destroy(&snapshot);
     }
-    int result=bw_native_send_inspect(base,identity,out);
+    int result=bw_native_send_inspect_light(base,identity,out);
     if(!result&&out->state==BW_PREPARED_VALID&&(identity->kind==BW_PROVIDER_FOLDER||identity->kind==BW_PROVIDER_CONTAINER)){
         if(out->prepared_policy==3){
             if(ordinary_projection(identity,out)){out->state=BW_PREPARED_UNKNOWN;return -1;}
