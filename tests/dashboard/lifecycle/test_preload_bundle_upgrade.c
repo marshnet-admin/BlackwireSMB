@@ -112,6 +112,9 @@ int main(int argc,char **argv){CHECK(argc==2);char file[2048];struct bw_preload_
  uint8_t fw8_hash[32];CHECK(!pb_hex("3f68bee76f507878cd3e083a8b49ebb39932dd5f360329321bbc5614178e87e2",fw8_hash));
  CHECK(pu_previous_match(889232,fw8_hash));CHECK(!pu_previous_match(889231,fw8_hash));CHECK(!pu_previous_match(889233,fw8_hash));
  fw8_hash[0]^=1;CHECK(!pu_previous_match(889232,fw8_hash));
+ uint8_t fw8b_hash[32];CHECK(!pb_hex("3fe0a7a45df0e3175370f6578aed690c3064365e2948bd42ace3e527f14e5f75",fw8b_hash));
+ CHECK(pu_previous_match(889616,fw8b_hash));CHECK(!pu_previous_match(889615,fw8b_hash));CHECK(!pu_previous_match(889617,fw8b_hash));
+ fw8b_hash[0]^=1;CHECK(!pu_previous_match(889616,fw8b_hash));
  struct bw_preload_bundle_upgrade_request q=fixture(argv[1],0);CHECK(!bw_preload_bundle_upgrade_workspace(q.data_root,q.game));execute(&q,0,1);CHECK(access(workspace,F_OK)<0&&errno==ENOENT);CHECK(!bw_preload_bundle_upgrade_workspace(q.data_root,q.game));CHECK(!bw_preload_bundle_verify_checked(&q.bundle,&r));
  q=fixture(argv[1],1);struct stat before,after;joined_path(file,current_root,"fakelib2/libSceAmpr.sprx");CHECK(!lstat(file,&before));execute(&q,0,1);CHECK(!lstat(file,&after)&&pb_same(&before,&after));
  /* Reader-only owned installations migrate without any global pack. */

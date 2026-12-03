@@ -5,6 +5,18 @@
  * fragmentation, TexFAT and unknown critical entries refuse explicitly.
  * No mounting, extraction, filesystem writes or retained allocations. */
 #include <stdlib.h>
+/* Diagnostic resident builds name the refused exFAT path. The reader is built
+ * without BW_SEND_DIAGNOSTIC, so its bytes are unchanged by this. */
+#if defined(BW_SEND_DIAGNOSTIC) && BW_SEND_DIAGNOSTIC
+#include "send_diagnostic.h"
+#define EX_CHAR_REFUSED(why,c,at) (bw_send_log("container-path-refused","fs=exfat reason=%s char=U+%04X index=%u",(why),(unsigned)(c),(unsigned)(at)),BW_PFS_PATH)
+#define EX_NAME_REFUSED(why,a,b) (bw_send_log("container-path-refused","fs=exfat reason=%s name=%.300s other=%.300s",(why),(a),(b)),BW_PFS_PATH)
+#define EX_PATH_TOO_LONG(dir,dir_length,leaf) (bw_send_log("container-path-refused","fs=exfat reason=path_too_long folder=%.*s leaf=%.300s bytes=%zu",(int)((dir_length)>600?600:(dir_length)),(dir),(leaf),(size_t)(dir_length)+1+strlen(leaf)),BW_PFS_PATH)
+#else
+#define EX_CHAR_REFUSED(why,c,at) BW_PFS_PATH
+#define EX_NAME_REFUSED(why,a,b) BW_PFS_PATH
+#define EX_PATH_TOO_LONG(dir,dir_length,leaf) BW_PFS_PATH
+#endif
 
 static uint16_t ex16(const uint8_t *p){return (uint16_t)(p[0]|(uint16_t)p[1]<<8);}
 static uint32_t ex32(const uint8_t *p){return (uint32_t)ex16(p)|(uint32_t)ex16(p+2)<<16;}
@@ -67,15 +79,15 @@ static uint16_t ex_name_hash(struct bw_exfat *p,const uint16_t *name,unsigned le
 }
 static int ex_name_text(struct ex_item *item){
     size_t used=0;for(unsigned i=0;i<item->length;i++){uint32_t c=item->name[i];
-        if(c<32||c==127||(c<128&&strchr("\"*/:<>?\\|",(int)c)))return BW_PFS_PATH;
-        if(c>=0xd800&&c<=0xdbff){if(++i>=item->length||item->name[i]<0xdc00||item->name[i]>0xdfff)return BW_PFS_PATH;
+        if(c<32||c==127||(c<128&&strchr("\"*/:<>?\\|",(int)c)))return EX_CHAR_REFUSED("forbidden_character",c,i);
+        if(c>=0xd800&&c<=0xdbff){if(++i>=item->length||item->name[i]<0xdc00||item->name[i]>0xdfff)return EX_CHAR_REFUSED("broken_surrogate",c,i);
             c=0x10000+((c-0xd800)<<10)+(item->name[i]-0xdc00);
-        }else if(c>=0xdc00&&c<=0xdfff)return BW_PFS_PATH;
-        unsigned n=c<0x80?1:c<0x800?2:c<0x10000?3:4;if(used+n>255)return BW_PFS_PATH;
+        }else if(c>=0xdc00&&c<=0xdfff)return EX_CHAR_REFUSED("broken_surrogate",c,i);
+        unsigned n=c<0x80?1:c<0x800?2:c<0x10000?3:4;if(used+n>255)return EX_CHAR_REFUSED("name_over_255_bytes",c,i);
         if(n==1)item->text[used++]=(char)c;
         else{item->text[used++]=(char)((n==2?0xc0:n==3?0xe0:0xf0)|(c>>(6*(n-1))));
             for(unsigned j=n-1;j;j--)item->text[used++]=(char)(0x80|((c>>(6*(j-1)))&63));}
-    }item->text[used]=0;return bw_manifest_validate_path(item->text,used)?BW_PFS_PATH:0;
+    }item->text[used]=0;return bw_manifest_validate_path(item->text,used)?EX_NAME_REFUSED("manifest_path_rule",item->text,""):0;
 }
 /* 0=item, 1=unused/end entry, 2=skipped inactive/benign/system entry. */
 static int ex_entry(struct bw_exfat *p,uint64_t base,uint64_t length,uint32_t at,int root,struct ex_item *item){
@@ -135,7 +147,7 @@ static int ex_walk_nodes(struct bw_exfat *p,bw_pfs_visit_fn visit,void *context,
             struct ex_slot *old=slots+slot;if(!old->parent){*old=(struct ex_slot){hash,frame->cluster,at};break;}
             if(n==capacity){result=BW_PFS_LIMIT;goto done;}
             if(old->parent==frame->cluster&&old->hash==hash){struct ex_item other;result=ex_entry(p,frame->base,frame->size,old->at,!depth,&other);
-                if(result||ex_equal(p,&item,&other)){result=result<0?result:BW_PFS_PATH;goto done;}}
+                if(result||ex_equal(p,&item,&other)){result=result<0?result:result?BW_PFS_PATH:EX_NAME_REFUSED("case_insensitive_duplicate",item.text,other.text);goto done;}}
         }
         /* Validate allocation once per namespace walk, not again for every
          * unrelated directory entry scanned during each path lookup. Source
@@ -145,7 +157,7 @@ static int ex_walk_nodes(struct bw_exfat *p,bw_pfs_visit_fn visit,void *context,
         if(item.node.blocks){extents[total++]=(struct ex_extent){item.node.base,item.node.base+(uint64_t)item.node.blocks*p->cluster_size};
             /* Reject cycles and repeated directory allocations before descending. */
             if(item.node.mode==0x4000)for(unsigned i=0;i<=depth;i++)if(frames[i].cluster==item.node.id){result=BW_PFS_FORMAT;goto done;}}
-        size_t prefix=frame->prefix,length=strlen(item.text);if(prefix+!!prefix+length>BW_MANIFEST_MAX_PATH){result=BW_PFS_PATH;goto done;}
+        size_t prefix=frame->prefix,length=strlen(item.text);if(prefix+!!prefix+length>BW_MANIFEST_MAX_PATH){result=EX_PATH_TOO_LONG(path,prefix,item.text);goto done;}
         if(prefix)path[prefix++]='/';memcpy(path+prefix,item.text,length+1);
         if(item.node.mode==0x4000){if(depth==BW_PFS_MAX_DEPTH){result=BW_PFS_LIMIT;goto done;}
             if(directories){files++;if(visit&&visit(context,path,&item.node)){result=BW_PFS_CALLBACK;goto done;}}

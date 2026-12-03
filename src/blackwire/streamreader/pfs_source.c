@@ -3,6 +3,16 @@
 #include "pfs_source.h"
 #include <stdlib.h>
 #include <string.h>
+/* Diagnostic resident builds name the refused path. The reader is built
+ * without BW_SEND_DIAGNOSTIC, so its bytes are unchanged by this. */
+#if defined(BW_SEND_DIAGNOSTIC) && BW_SEND_DIAGNOSTIC
+#include "send_diagnostic.h"
+#define PFS_PATH_REFUSED(why,a,b) (bw_send_log("container-path-refused","reason=%s name=%.300s other=%.300s",(why),(a),(b)),BW_PFS_PATH)
+#define PFS_PATH_TOO_LONG(dir,dir_length,leaf) (bw_send_log("container-path-refused","reason=path_too_long folder=%.*s leaf=%.300s bytes=%zu",(int)((dir_length)>600?600:(dir_length)),(dir),(leaf),(size_t)(dir_length)+1+strlen(leaf)),BW_PFS_PATH)
+#else
+#define PFS_PATH_REFUSED(why,a,b) BW_PFS_PATH
+#define PFS_PATH_TOO_LONG(dir,dir_length,leaf) BW_PFS_PATH
+#endif
 
 #define FILE_TYPE 0x8000u
 #define DIR_TYPE 0x4000u
@@ -81,11 +91,11 @@ static int entry(struct bw_pfs *p,uint64_t base,uint64_t length,uint64_t at,stru
     if (id>=p->inode_count || size<24 || size%8 || !span(at,size,length) ||
         !name_size || name_size>255 || name_size>=size-16) return BW_PFS_FORMAT;
     result=metadata(p,base+at+16,name,name_size+1);if (result) return result;
-    if (name[name_size] || memchr(name,0,name_size) || memchr(name,'/',name_size)) return BW_PFS_PATH;
+    if (name[name_size] || memchr(name,0,name_size) || memchr(name,'/',name_size)) return PFS_PATH_REFUSED("raw_name_nul_or_slash","","");
     memcpy(out->name,name,name_size);out->name[name_size]=0;
     out->inode=id;out->type=type;out->size=size;
     if (strcmp(out->name,".") && strcmp(out->name,"..") &&
-        bw_manifest_validate_path(out->name,name_size)!=BW_MANIFEST_OK) return BW_PFS_PATH;
+        bw_manifest_validate_path(out->name,name_size)!=BW_MANIFEST_OK) return PFS_PATH_REFUSED("name_character_or_utf8",out->name,"");
     return 0;
 }
 struct extent { uint64_t first,last; };
@@ -167,7 +177,7 @@ static int unique_name(struct bw_pfs *p,struct name_slot *slots,size_t mask,
             int result=inode_read(p,parent,&directory);if (result) return result;
             result=entry(p,directory.base,directory.logical_size,old->at,&item);
             if (result) return result==1?BW_PFS_FORMAT:result;
-            if (name_equal(name,item.name)) return BW_PFS_PATH;
+            if (name_equal(name,item.name)) return PFS_PATH_REFUSED("case_insensitive_duplicate",name,item.name);
         }
     }
     return BW_PFS_LIMIT;
@@ -210,7 +220,7 @@ static int walk_nodes(struct bw_pfs *p,bw_pfs_visit_fn visit,void *context,uint3
         visited[item.inode/8]|=(uint8_t)(1u<<(item.inode%8));
         result=unique_name(p,names,capacity-1,frame->inode.id,(uint32_t)at,item.name);if (result) goto done;
         size_t length=strlen(item.name),prefix=frame->prefix;
-        if (prefix+!!prefix+length>BW_MANIFEST_MAX_PATH) { result=BW_PFS_PATH;goto done; }
+        if (prefix+!!prefix+length>BW_MANIFEST_MAX_PATH) { result=PFS_PATH_TOO_LONG(path,prefix,item.name);goto done; }
         if (prefix) path[prefix++]='/';
         memcpy(path+prefix,item.name,length+1);
         struct bw_pfs_inode node;

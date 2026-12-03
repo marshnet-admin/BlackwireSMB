@@ -42,6 +42,7 @@ then press Play on each game once; the first launch performs the swap.
 | Pin | Size (bytes) | SHA-256 | Installed by |
 | --- | --- | --- | --- |
 | `pu_fw8_fork1` | 889,232 | `3f68bee76f507878cd3e083a8b49ebb39932dd5f360329321bbc5614178e87e2` | fw 8.00 fork, commits `27c52ee`..`8818a3f` (builds fw8-dev-34..36) |
+| `pu_fw8_fork2` | 889,616 | `3fe0a7a45df0e3175370f6578aed690c3064365e2948bd42ace3e527f14e5f75` | adaptive read-ahead, commit `9cb544f` (builds fw8-dev-37..39, fw8-rel-37) |
 
 Older upstream readers (beta.1/beta.2 and earlier development builds) are
 already pinned in the same list.
@@ -50,8 +51,8 @@ already pinned in the same list.
 
 | Size (bytes) | SHA-256 | Shipped by |
 | --- | --- | --- |
-| 889,616 | `3fe0a7a45df0e3175370f6578aed690c3064365e2948bd42ace3e527f14e5f75` | adaptive read-ahead builds (fw8-dev-37 diagnostic, fw8-rel-37 release) |
+| 889,616 | `1888488bde2623e7cc892a1f0d0c461d58f810c506d9fc3ff6638be3798ca2be` | `=` allowed in file names (fw8-dev-40 diagnostic, fw8-rel-40 release) |
 
-Its backup is `build/backups/readers/libSceAmpr-fw8-37-3fe0a7a4.sprx`. Move
-this row into the pinned table, as `pu_fw8_fork2`, in the commit that next
+Its backup is `build/backups/readers/libSceAmpr-fw8-40-1888488b.sprx`. Move
+this row into the pinned table, as `pu_fw8_fork3`, in the commit that next
 changes the reader.

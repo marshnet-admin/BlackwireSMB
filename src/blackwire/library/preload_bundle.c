@@ -586,8 +586,12 @@ static const struct pb_pin pu_beta03_2={"libSceAmpr.sprx",843696,
  * replaces before it is loaded on the console. */
 static const struct pb_pin pu_fw8_fork1={"libSceAmpr.sprx",889232,
     "3f68bee76f507878cd3e083a8b49ebb39932dd5f360329321bbc5614178e87e2"};
+/* Adaptive read-ahead fork reader shipped by commit 9cb544f (fw8-dev-37,
+ * fw8-rel-37, fw8-dev-38/39). See docs/READER-UPGRADES.md. */
+static const struct pb_pin pu_fw8_fork2={"libSceAmpr.sprx",889616,
+    "3fe0a7a45df0e3175370f6578aed690c3064365e2948bd42ace3e527f14e5f75"};
 static int pu_previous_match(uint64_t size,const uint8_t actual[32]){
-    const struct pb_pin *known[]={&pu_previous,&pu_public07,&pu_public09,&pu_public10a,&pu_live10a,&pu_reference348,&pu_home7944,&pu_home_diag7c,&pu_standalone_preview1,&pu_compressed_dev2,&pu_compressed_dev3,&pu_compressed_dev5,&pu_two_sources_dev6,&pu_beta03_2,&pu_fw8_fork1};uint8_t expected[32];
+    const struct pb_pin *known[]={&pu_previous,&pu_public07,&pu_public09,&pu_public10a,&pu_live10a,&pu_reference348,&pu_home7944,&pu_home_diag7c,&pu_standalone_preview1,&pu_compressed_dev2,&pu_compressed_dev3,&pu_compressed_dev5,&pu_two_sources_dev6,&pu_beta03_2,&pu_fw8_fork1,&pu_fw8_fork2};uint8_t expected[32];
     for(unsigned i=0;i<sizeof known/sizeof known[0];i++)
         if(size==known[i]->size&&!pb_hex(known[i]->hex,expected)&&!memcmp(actual,expected,32))return 1;
     return 0;

@@ -66,7 +66,9 @@ static enum bw_manifest_error valid_path(const char *path, size_t size) {
             component = i + 1;
         } else {
             uint8_t c = (uint8_t)path[i];
-            if (c < 32 || c == 127 || c == '\\' || c == ':' || c == '=' || c == '|') return BW_MANIFEST_PATH;
+            /* '=' is legal in game file names (e.g. cutscene videos); no
+             * Blackwire format splits stored paths on it. */
+            if (c < 32 || c == 127 || c == '\\' || c == ':' || c == '|') return BW_MANIFEST_PATH;
         }
     }
     return valid_utf8((const uint8_t *)path, size) ? BW_MANIFEST_OK : BW_MANIFEST_UTF8;
